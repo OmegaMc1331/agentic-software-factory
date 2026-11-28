@@ -12,6 +12,7 @@ from ci_capture import capture
 from ci_python import contract_selector
 
 ROOT = Path(__file__).resolve().parents[2]
+MEMORY_API = ["cargo", "test", "--locked", "-p", "factory-api", "--test", "memory", "-j", "1"]
 MODES = {
     "security-fixes": [["cargo", "test", "-p", "factory-mcp", "--test", "http_mcp", "--locked", "-j", "1", "--", "--test-threads=1"], ["cargo", "test", "-p", "factory-db", "--lib", "linked_sqlite_contains_the_wal_memory_disclosure_fix", "--locked", "-j", "1", "--", "--test-threads=1"]],
     "rust": [["cargo", "fmt", "--all", "--", "--check"], ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "-j", "1", "--", "-D", "warnings"], ["cargo", "test", "--workspace", "--locked", "-j", "1", "--", "--test-threads=1"]],
@@ -23,7 +24,7 @@ MODES = {
     "embedded-tests": [["cargo", "test", "--release", "--locked", "-p", "factory-api", "--features", "embedded-dashboard", "-j", "1", "--", "--test-threads=1"]],
     "embedded-compile": [["cargo", "test", "--release", "--locked", "-p", "factory-api", "--features", "embedded-dashboard", "-j", "1", "--no-run"]],
     "d8-memory": [
-        ["cargo", "test", "--locked", "-p", "factory-api", "--test", "memory", "-j", "1", "--", "--test-threads=1"],
+        MEMORY_API + ["--", "--test-threads=1"],
         ["cargo", "test", "--locked", "-p", "factory-files", "-j", "1"],
         ["cargo", "test", "--locked", "-p", "factory-memory", "-j", "1"],
         ["cargo", "test", "--locked", "-p", "factory-agent", "-j", "1"],
@@ -35,6 +36,13 @@ MODES = {
     "contracts": [["node", "--test", "--test-reporter=tap", "scripts/release-checksums.test.mjs"], ["python", "-B", "scripts/v2_baseline.py", "inventory", "--check"], ["python", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_v2_baseline.py"], ["python", "-B", "-m", "unittest", "discover", "-s", "scripts/v2_p14", "-p", "test_*.py"]],
 }
 RELEASE_MODES = {"build", "embedded-tests", "embedded-compile"}
+MODES["d9-memory"] = [
+    MODES["d8-memory"][0],
+    MEMORY_API,
+    *MODES["d8-memory"][1:],
+    ["cargo", "test", "--locked", "-p", "factory-core", "--test", "memory_context", "-j", "1"],
+    ["cargo", "test", "--locked", "-p", "factory-policy", "-j", "1"],
+]
 
 
 def tracked_fingerprint():

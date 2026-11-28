@@ -5,18 +5,18 @@ use std::time::Duration;
 impl Factory {
     pub fn project_memory(&self) -> Result<factory_memory::MemoryService<'_>, FactoryError> {
         self.execution.validate_root()?;
-        let mut secrets = factory_policy::Secrets::new();
+        let mut secrets = factory_memory::ScreeningSecrets::default();
         for (key, value) in std::env::vars() {
             if ["TOKEN", "SECRET", "PASSWORD", "API_KEY"]
                 .iter()
                 .any(|part| key.to_ascii_uppercase().contains(part))
             {
-                secrets.add(&value, 4);
+                secrets.register_environment(&value);
             }
         }
         for agent in self.agents.config().agents.values() {
             for value in agent.env.values() {
-                secrets.add(value, 4);
+                secrets.register_agent_configuration(value);
             }
         }
         Ok(factory_memory::MemoryService::new(

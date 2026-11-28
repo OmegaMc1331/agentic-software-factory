@@ -4,7 +4,7 @@ use axum::{
     Router,
 };
 use factory_api::{application_router, ApiOptions, ApplicationOptions, FactoryApplication};
-use factory_memory::RepositorySourceDiagnostic;
+use factory_memory::{RepositorySourceDiagnostic, SourceScreenField, SourceScreeningDiagnostic};
 use factory_projects::ProjectLimits;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -21,7 +21,92 @@ struct Fixture {
     app: Arc<FactoryApplication>,
 }
 
-type ObservedResponse = (StatusCode, Value, Option<RepositorySourceDiagnostic>);
+#[derive(Default)]
+struct SourceObservations {
+    repository: Option<RepositorySourceDiagnostic>,
+    screening: Option<SourceScreeningDiagnostic>,
+}
+
+type ObservedResponse = (StatusCode, Value, SourceObservations);
+
+fn in_fixture_process(overrides: &[(&str, &str)]) -> bool {
+    const CHILD: &str = "ASF_MEMORY_INTEGRATION_CHILD";
+    let current = std::thread::current();
+    let test = current
+        .name()
+        .expect("ASF_QA_CHECKPOINT:memory.fixture.process");
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return true;
+    }
+    let mut command = std::process::Command::new(
+        std::env::current_exe().expect("ASF_QA_CHECKPOINT:memory.fixture.process"),
+    );
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env_clear()
+        .env(CHILD, test)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // Keep the runtime and executable lookup inputs. Test-owned credentials
+    // can only enter via the explicit overrides for a screening control.
+    for name in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command.envs(overrides.iter().copied());
+    let output = command
+        .output()
+        .expect("ASF_QA_CHECKPOINT:memory.fixture.process");
+    // Never relay a child transcript or a nested libtest result. The CI
+    // projector additionally validates detail names and values by test.
+    for text in [&output.stdout, &output.stderr] {
+        for line in String::from_utf8_lossy(text).lines().map(str::trim) {
+            if let Some(detail) = line.strip_prefix("ASF_QA_DETAIL:") {
+                if detail.len() <= 130
+                    && detail.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"._=".contains(&b)
+                    })
+                {
+                    eprintln!("ASF_QA_DETAIL:{detail}");
+                }
+            } else if let Some((_, rest)) = line.split_once("ASF_QA_CHECKPOINT:") {
+                let checkpoint = rest.split(':').next().unwrap_or("");
+                if !checkpoint.is_empty()
+                    && checkpoint.len() <= 80
+                    && checkpoint
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._".contains(&b))
+                {
+                    eprintln!("ASF_QA_CHECKPOINT:{checkpoint}");
+                }
+            }
+        }
+    }
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+        "ASF_QA_CHECKPOINT:memory.fixture.process"
+    );
+    false
+}
 
 fn report_git_fixture(root: &std::path::Path) {
     let probe = |argument| {
@@ -68,14 +153,31 @@ fn report_response(label: &str, (status, body, detail): &ObservedResponse) {
     };
     eprintln!("ASF_QA_DETAIL:{label}.status={}", status.as_u16());
     eprintln!("ASF_QA_DETAIL:{label}.code={code}");
-    if let Some(detail) = detail {
+    if let Some(detail) = detail.repository {
         eprintln!("ASF_QA_DETAIL:{label}.phase={}", detail.phase());
         eprintln!("ASF_QA_DETAIL:{label}.category={}", detail.category());
+    }
+    if let Some(screen) = detail.screening {
+        eprintln!("ASF_QA_DETAIL:{label}.screen_phase=source_screen");
+        eprintln!("ASF_QA_DETAIL:{label}.screen_field={}", screen.field.code());
+        for (name, matched) in [
+            ("known_value", screen.registered_value),
+            ("environment", screen.environment),
+            ("agent_configuration", screen.agent_configuration),
+            ("token_prefix", screen.token_prefix),
+            ("private_key", screen.private_key),
+            ("credential_assignment", screen.credential_assignment),
+        ] {
+            eprintln!("ASF_QA_DETAIL:{label}.screen_{name}={}", u8::from(matched));
+        }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_cancels_an_owned_manual_memory_extractor_without_waiting_for_its_timeout() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let f = Arc::new(Fixture::new().await);
     let context = f
         .app
@@ -441,10 +543,16 @@ impl Fixture {
             .await
             .unwrap();
         let status = response.status();
-        let detail = response
-            .extensions()
-            .get::<RepositorySourceDiagnostic>()
-            .copied();
+        let detail = SourceObservations {
+            repository: response
+                .extensions()
+                .get::<RepositorySourceDiagnostic>()
+                .copied(),
+            screening: response
+                .extensions()
+                .get::<SourceScreeningDiagnostic>()
+                .copied(),
+        };
         let text = response.into_body().collect().await.unwrap().to_bytes();
         (
             status,
@@ -470,6 +578,9 @@ impl Fixture {
 }
 #[tokio::test]
 async fn security_authentication_csrf_origin_and_payload_bounds_remain_authoritative() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let f = Fixture::new().await;
     let path = format!("/api/projects/{}/memory", f.a);
     let body = json!({"memory":f.input(&f.a)});
@@ -502,6 +613,9 @@ async fn security_authentication_csrf_origin_and_payload_bounds_remain_authorita
 }
 #[tokio::test]
 async fn sec_01_04_cross_project_read_edit_delete_and_source_forgery_are_rejected() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let f = Fixture::new().await;
     let m = f.create().await;
     let path = format!("/{}", m["id"].as_str().unwrap());
@@ -530,6 +644,9 @@ async fn sec_01_04_cross_project_read_edit_delete_and_source_forgery_are_rejecte
 }
 #[tokio::test]
 async fn mem_crud_cas_disable_search_and_genuine_deletion_are_backend_operations() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let f = Fixture::new().await;
     let m = f.create().await;
     let id = m["id"].as_str().unwrap();
@@ -600,6 +717,9 @@ async fn mem_crud_cas_disable_search_and_genuine_deletion_are_backend_operations
 }
 #[tokio::test]
 async fn settings_are_revisioned_extraction_is_disabled_and_source_reads_use_p05() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let f = Fixture::new().await;
     let (status, settings) = f.call(&f.a, "/settings", "GET", json!({})).await;
     assert_eq!(
@@ -681,6 +801,9 @@ async fn settings_are_revisioned_extraction_is_disabled_and_source_reads_use_p05
 
 #[tokio::test]
 async fn rejected_p05_source_retains_typed_diagnostics_and_blocks_extraction() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let f = Fixture::new().await;
     let context = f
         .app
@@ -716,7 +839,7 @@ async fn rejected_p05_source_retains_typed_diagnostics_and_blocks_extraction() {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["code"], "invalid_memory_source");
         assert_eq!(body.as_object().unwrap().len(), 2);
-        let observed = observed.unwrap();
+        let observed = observed.repository.unwrap();
         assert_eq!((observed.phase(), observed.category()), (phase, category));
     }
     let (_, mut settings) = f.call(&f.a, "/settings", "GET", json!({})).await;
@@ -735,8 +858,151 @@ async fn rejected_p05_source_retains_typed_diagnostics_and_blocks_extraction() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["code"], "invalid_memory_source");
-    assert_eq!(observed.unwrap().category(), "file_not_found");
+    assert_eq!(observed.repository.unwrap().category(), "file_not_found");
     let db = context.db.lock().unwrap();
     assert!(db.memory_extractions(&f.a).unwrap().is_empty());
     assert!(db.list_agent_sessions(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn source_screening_classifies_synthetic_matches_without_disclosing_inputs() {
+    const BENIGN: &str = "demo";
+    const METADATA: &str = "provenance-fixture.md";
+    const CONFIGURED: &str = "configured-fixture-value";
+    if !in_fixture_process(&[
+        ("ASF_MEMORY_FIXTURE_TOKEN_COLLISION", BENIGN),
+        ("ASF_MEMORY_FIXTURE_TOKEN_METADATA", METADATA),
+    ]) {
+        return;
+    }
+    let fixture = Fixture::new().await;
+    let a = fixture
+        .app
+        .projects
+        .context(&factory_projects::ProjectId::parse(&fixture.a).unwrap())
+        .unwrap();
+    let b = fixture
+        .app
+        .projects
+        .context(&factory_projects::ProjectId::parse(&fixture.b).unwrap())
+        .unwrap();
+    let mut config = factory_core::Config::default();
+    config.agents.insert(
+        "screening-fixture".into(),
+        serde_json::from_value(json!({
+            "kind":"custom", "command":"python",
+            "env":{"ASF_FIXTURE_ONLY":CONFIGURED, "ASF_FIXTURE_SHARED":BENIGN},
+        }))
+        .unwrap(),
+    );
+    config.write_atomic(&a.root).unwrap();
+    let ordinary = "Repository style guide uses clear headings.";
+    let assignment = format!("{}: {}", "password", "synthetic-invalid-value");
+    let token = format!("{}{}", ["gh", "p_"].concat(), "Z".repeat(24));
+    let key_header = ["-----BEGIN", " PRIVATE KEY-----"].concat();
+    let multiple = format!("{BENIGN}\n{token}\n{key_header}\n{assignment}");
+    let public_error =
+        factory_core::FactoryError::Memory(factory_memory::Error::Sensitive).to_string();
+    let content = SourceScreenField::RepositoryContent;
+    // Six compact indicators in the same order as the diagnostic struct.
+    let cases = [
+        (&fixture.a, &a, "ordinary.md", ordinary, content, None),
+        (&fixture.b, &b, "ordinary.md", ordinary, content, None),
+        (
+            &fixture.b,
+            &b,
+            "ordinary.md",
+            "A demo paragraph.",
+            content,
+            Some([true, true, false, false, false, false]),
+        ),
+        (
+            &fixture.b,
+            &b,
+            METADATA,
+            ordinary,
+            SourceScreenField::Metadata,
+            Some([true, true, false, false, false, false]),
+        ),
+        (
+            &fixture.a,
+            &a,
+            "ordinary.md",
+            CONFIGURED,
+            content,
+            Some([true, false, true, false, false, false]),
+        ),
+        (&fixture.b, &b, "ordinary.md", CONFIGURED, content, None),
+        (
+            &fixture.b,
+            &b,
+            "ordinary.md",
+            assignment.as_str(),
+            content,
+            Some([false, false, false, false, false, true]),
+        ),
+        (
+            &fixture.b,
+            &b,
+            "ordinary.md",
+            token.as_str(),
+            content,
+            Some([false, false, false, true, false, false]),
+        ),
+        (
+            &fixture.a,
+            &a,
+            "ordinary.md",
+            multiple.as_str(),
+            content,
+            Some([true, true, true, true, true, true]),
+        ),
+    ];
+    for (project, context, path, data, field, expected) in cases {
+        std::fs::write(context.root.join(path), data).unwrap();
+        let source = json!({"projectId":project,"reference":{
+            "kind":"repository_file","rootId":context.files.primary_root().id,"path":path
+        }});
+        let (status, body, observed) = fixture
+            .call_observed(project, "/sources/resolve", "POST", source)
+            .await;
+        if let Some(
+            [registered_value, environment, agent_configuration, token_prefix, private_key, credential_assignment],
+        ) = expected
+        {
+            let diagnostic = SourceScreeningDiagnostic {
+                field,
+                registered_value,
+                environment,
+                agent_configuration,
+                token_prefix,
+                private_key,
+                credential_assignment,
+            };
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "ASF_QA_CHECKPOINT:memory.screening.rejection"
+            );
+            assert_eq!(
+                observed.screening,
+                Some(diagnostic),
+                "ASF_QA_CHECKPOINT:memory.screening.category"
+            );
+            assert!(observed.repository.is_none());
+            assert!(
+                body["code"] == "sensitive_memory_content"
+                    && body.as_object().is_some_and(|map| map.len() == 2)
+                    && body["error"] == public_error,
+                "ASF_QA_CHECKPOINT:memory.screening.http_contract"
+            );
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "ASF_QA_CHECKPOINT:memory.screening.ordinary"
+            );
+            assert!(observed.screening.is_none());
+        }
+    }
 }

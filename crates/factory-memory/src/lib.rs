@@ -20,6 +20,8 @@ pub enum Error {
     RepositorySource(RepositorySourceDiagnostic),
     #[error("Memory content contains a known credential or credential pattern; remove sensitive material")]
     Sensitive,
+    #[error("Memory content contains a known credential or credential pattern; remove sensitive material")]
+    SensitiveSource(SourceScreeningDiagnostic),
     #[error("Memory policy denies extraction, category or source access")]
     Policy,
     #[error("Memory or extraction size limit reached")]
@@ -51,12 +53,82 @@ fn repository_source_error(phase: &'static str, category: &'static str) -> Error
     Error::RepositorySource(RepositorySourceDiagnostic { phase, category })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceScreenField {
+    RepositoryContent,
+    OtherContent,
+    Metadata,
+}
+
+impl SourceScreenField {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::RepositoryContent => "repository_content",
+            Self::OtherContent => "other_content",
+            Self::Metadata => "metadata",
+        }
+    }
+}
+
+/// In-process classification of the first rejected source field.
+/// This carries no matched text, offsets, variable names or value hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceScreeningDiagnostic {
+    pub field: SourceScreenField,
+    pub registered_value: bool,
+    pub environment: bool,
+    pub agent_configuration: bool,
+    pub token_prefix: bool,
+    pub private_key: bool,
+    pub credential_assignment: bool,
+}
+
+#[derive(Default)]
+pub struct ScreeningSecrets {
+    registered: Secrets,
+    environment: Secrets,
+    agent_configuration: Secrets,
+}
+
+impl ScreeningSecrets {
+    pub fn register_environment(&mut self, value: &str) {
+        self.registered.add(value, 4);
+        self.environment.add(value, 4);
+    }
+
+    pub fn register_agent_configuration(&mut self, value: &str) {
+        self.registered.add(value, 4);
+        self.agent_configuration.add(value, 4);
+    }
+}
+
+impl From<Secrets> for ScreeningSecrets {
+    fn from(registered: Secrets) -> Self {
+        Self {
+            registered,
+            ..Self::default()
+        }
+    }
+}
+
+fn credential_patterns() -> &'static regex::RegexSet {
+    static PATTERNS: OnceLock<regex::RegexSet> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        regex::RegexSet::new([
+            r"(?im)\b(?:sk-proj-|sk-live-|ghp_|github_pat_|AKIA)[A-Za-z0-9_-]{12,}",
+            r"(?im)-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----",
+            r#"(?im)(?:api[_-]?key|access[_-]?token|password|secret|authorization|cookie)["']?\s*[:=]\s*["']?[^\s"',}]{8,}"#,
+        ])
+        .expect("static credential patterns")
+    })
+}
+
 pub struct MemoryService<'a> {
     db: &'a FactoryDb,
     project: &'a str,
     root: &'a Path,
     files: FileService,
-    secrets: Secrets,
+    secrets: ScreeningSecrets,
     ignores: OnceLock<factory_context::IgnoreRules>,
 }
 
@@ -126,7 +198,7 @@ impl<'a> MemoryService<'a> {
         db: &'a FactoryDb,
         project: &'a str,
         root: &'a Path,
-        secrets: Secrets,
+        secrets: impl Into<ScreeningSecrets>,
     ) -> Result<Self> {
         if !valid_id(project, "p_") {
             return Err(Error::Source);
@@ -147,7 +219,7 @@ impl<'a> MemoryService<'a> {
             project,
             root,
             files,
-            secrets,
+            secrets: secrets.into(),
             ignores: OnceLock::new(),
         })
     }
@@ -167,10 +239,25 @@ impl<'a> MemoryService<'a> {
         Ok(self.db.memory_save_settings(self.project, value)?)
     }
     pub fn screen(&self, text: &str) -> Result<()> {
-        static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
-        let pattern=PATTERN.get_or_init(||regex::Regex::new(r#"(?im)(?:\b(?:sk-proj-|sk-live-|ghp_|github_pat_|AKIA)[A-Za-z0-9_-]{12,}|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----|(?:api[_-]?key|access[_-]?token|password|secret|authorization|cookie)["']?\s*[:=]\s*["']?[^\s"',}]{8,})"#).expect("static credential pattern"));
-        if self.secrets.redact(text) != text || pattern.is_match(text) {
+        if self.secrets.registered.redact(text) != text || credential_patterns().is_match(text) {
             return Err(Error::Sensitive);
+        }
+        Ok(())
+    }
+
+    fn screen_source(&self, text: &str, field: SourceScreenField) -> Result<()> {
+        let registered_value = self.secrets.registered.redact(text) != text;
+        let patterns = credential_patterns().matches(text);
+        if registered_value || patterns.matched_any() {
+            return Err(Error::SensitiveSource(SourceScreeningDiagnostic {
+                field,
+                registered_value,
+                environment: self.secrets.environment.redact(text) != text,
+                agent_configuration: self.secrets.agent_configuration.redact(text) != text,
+                token_prefix: patterns.matched(0),
+                private_key: patterns.matched(1),
+                credential_assignment: patterns.matched(2),
+            }));
         }
         Ok(())
     }
@@ -421,8 +508,16 @@ impl<'a> MemoryService<'a> {
         if content.len() > 48000 {
             return Err(Error::Limit);
         }
-        self.screen(&content)?;
-        self.screen(&serde_json::to_string(&actual).map_err(DbError::from)?)?;
+        let content_field = if matches!(source.reference, MemorySourceRef::RepositoryFile { .. }) {
+            SourceScreenField::RepositoryContent
+        } else {
+            SourceScreenField::OtherContent
+        };
+        self.screen_source(&content, content_field)?;
+        self.screen_source(
+            &serde_json::to_string(&actual).map_err(DbError::from)?,
+            SourceScreenField::Metadata,
+        )?;
         Ok(ResolvedSource {
             provenance: MemoryProvenance {
                 source: actual,

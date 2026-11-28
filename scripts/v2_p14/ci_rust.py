@@ -33,9 +33,10 @@ CHECKPOINT = re.compile(
 DETAIL = re.compile(rb"ASF_QA_DETAIL:([a-z0-9._]{1,80})=([a-z0-9_]{1,48})")
 SETTINGS_TEST = ("factory-api", "memory", "settings_are_revisioned_extraction_is_disabled_and_source_reads_use_p05")
 SHUTDOWN_TEST = ("factory-api", "memory", "shutdown_cancels_an_owned_manual_memory_extractor_without_waiting_for_its_timeout")
+SCREENING_TEST = ("factory-api", "memory", "source_screening_classifies_synthetic_matches_without_disclosing_inputs")
 PTY_TEST = ("factory-runtime", "factory_runtime", "tests::slow_terminal_subscriber_does_not_stop_the_pty_or_healthy_stream")
 MEMORY_FIXTURE = frozenset("memory.fixture." + name for name in (
-    "tempdir", "application", "git_spawn", "git_status", "register", "open", "auth",
+    "tempdir", "application", "git_spawn", "git_status", "register", "open", "auth", "process",
 ))
 CHECKPOINTS = {
     SETTINGS_TEST:
@@ -49,6 +50,9 @@ CHECKPOINTS = {
             "deadline", "server_join", "cancellation", "server", "interrupted_status", "session_count",
             "session_terminal", "process_cleanup", "record_count", "record_state", "record_interrupted",
         )},
+    SCREENING_TEST: MEMORY_FIXTURE | {"memory.screening." + name for name in (
+        "ordinary", "rejection", "category", "http_contract",
+    )},
     ("factory-projects", "projects", "concurrent_registration_and_open_share_one_runtime"):
         {"ownership.concurrent." + name for name in ("live_context", "close", "second_owner", "reopen")},
     ("factory-projects", "projects", "registry_mutations_cannot_relink_or_remove_a_runtime_owned_by_another_manager"):
@@ -68,12 +72,16 @@ MEMORY_RESPONSE = {
         "memory_storage_or_execution_unavailable", "ok", "unknown",
     )),
     "phase": frozenset(("root", "reference", "parent", "open", "canonicalize", "containment", "snapshot", "revision", "content")),
+    "screen_phase": frozenset(("source_screen",)),
+    "screen_field": frozenset(("repository_content", "other_content", "metadata")),
     "category": frozenset((
         "invalid_file_reference", "unknown_workspace_root", "file_path_forbidden", "file_not_found",
         "file_revision_conflict", "file_limit", "file_resource_busy", "file_access_denied",
         "unsupported_file_content", "filesystem_error",
     )),
-}
+} | {"screen_" + name: (0, 1) for name in (
+    "known_value", "environment", "agent_configuration", "token_prefix", "private_key", "credential_assignment",
+)}
 SOURCE_DETAIL = {f"memory.source.{field}": rule for field, rule in MEMORY_RESPONSE.items()} | {
     "memory.source.revision": (0, 1),
     "memory.source.fixture_git": (0, 1),

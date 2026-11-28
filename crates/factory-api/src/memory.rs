@@ -59,7 +59,7 @@ impl IntoResponse for Error {
             FactoryError::Memory(MemoryError::Source | MemoryError::RepositorySource(_)) => {
                 (StatusCode::FORBIDDEN, "invalid_memory_source")
             }
-            FactoryError::Memory(MemoryError::Sensitive) => {
+            FactoryError::Memory(MemoryError::Sensitive | MemoryError::SensitiveSource(_)) => {
                 (StatusCode::BAD_REQUEST, "sensitive_memory_content")
             }
             FactoryError::Memory(MemoryError::Policy)
@@ -103,8 +103,14 @@ impl IntoResponse for Error {
             .into_response();
         // Response extensions are in-process metadata. The network status
         // and JSON maintain the existing Memory API error contract.
-        if let FactoryError::Memory(MemoryError::RepositorySource(detail)) = self.0 {
-            response.extensions_mut().insert(detail);
+        match self.0 {
+            FactoryError::Memory(MemoryError::RepositorySource(detail)) => {
+                response.extensions_mut().insert(detail);
+            }
+            FactoryError::Memory(MemoryError::SensitiveSource(detail)) => {
+                response.extensions_mut().insert(detail);
+            }
+            _ => {}
         }
         response
     }

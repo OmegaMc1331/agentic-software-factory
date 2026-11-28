@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { browserFailure, requireHttpOk } from "./browser-diagnostics.mjs";
+import { browserFailure, launchFactory, requireHttpOk } from "./browser-diagnostics.mjs";
 
 test("PRIV-07 authenticated error projects status alone", async () => {
   const payload = "synthetic-private-response-body";
@@ -54,4 +59,49 @@ test("keyboard failure emits bounded enum fields without private browser details
   ]) {
     assert.deepEqual(browserFailure(error, { ...state, ...unchecked }), { code: "BROWSER_EXECUTION" });
   }
+});
+
+test("browser target loss projects only an observed lifecycle state", () => {
+  const synthetic = "synthetic-private-connection-description";
+  assert.deepEqual(browserFailure(new Error(synthetic), undefined, "page_crashed"),
+    { code: "BROWSER_TARGET_LOST", lifecycle: "page_crashed" });
+  assert.deepEqual(browserFailure(new Error(synthetic), undefined, synthetic),
+    { code: "BROWSER_EXECUTION" });
+});
+
+test("staged launch verifies and uses the pinned executable descriptor", { skip: process.platform !== "linux" }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "asf-binary-proof-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const binary = path.join(root, "factory");
+  const data = await fs.readFile("/bin/true");
+  async function stage() {
+    await fs.writeFile(binary, data, { flag: "wx", mode: 0o500 });
+    const info = await fs.stat(binary, { bigint: true });
+    return JSON.stringify({ sha256: createHash("sha256").update(data).digest("hex"),
+      bytes: data.length, dev: info.dev.toString(), ino: info.ino.toString() });
+  }
+  const proof = await stage();
+  const job = await launchFactory(binary, proof, (command, fds) => {
+    assert.equal(command, "/proc/self/fd/3");
+    assert.equal(fds.length, 1);
+    return spawnSync(command, [], { stdio: ["ignore", "pipe", "pipe", ...fds] });
+  });
+  assert.equal(job.status, 0);
+  const reject = identity => assert.rejects(
+    launchFactory(binary, identity, () => assert.fail("Unverified binary reached launch")),
+    error => browserFailure(error).code === "STAGED_BINARY_REJECTED",
+  );
+  await fs.link(binary, path.join(root, "alias"));
+  await reject(proof);
+  await fs.unlink(path.join(root, "alias"));
+  await fs.chmod(binary, 0o700);
+  await fs.writeFile(binary, Buffer.alloc(data.length));
+  await fs.chmod(binary, 0o500);
+  await reject(proof);
+  await fs.rename(binary, path.join(root, "old"));
+  await stage();
+  await reject(proof);
+  await fs.unlink(binary);
+  await fs.symlink("/bin/true", binary);
+  await reject(proof);
 });

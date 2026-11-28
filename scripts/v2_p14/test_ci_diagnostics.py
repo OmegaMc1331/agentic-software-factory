@@ -212,9 +212,12 @@ fn real_declaration() {}
                 self.assertEqual(command["completedTestCount"], 0)
                 self.assertNotIn("failedTests", command)
 
-    def test_r8_observations_disallow_unknown_values_and_cross_test_fields(self):
+    def test_observations_disallow_unknown_values_and_cross_test_fields(self):
         for scope, fields in (
-            (SETTINGS_TEST, {"memory.source.status": 403, "memory.source.phase": "open"}),
+            (SETTINGS_TEST, {"memory.source.status": 400, "memory.source.code": "sensitive_memory_content",
+                             "memory.source.screen_phase": "source_screen", "memory.source.screen_field": "metadata",
+                             "memory.source.screen_environment": 1, "memory.source.screen_known_value": 1,
+                             "memory.source.screen_token_prefix": 0}),
             (PTY_TEST, {"pty.burst_bytes": 2293760, "pty.healthy_overflow": 0}),
         ):
             target = Target(scope[0], scope[1], "test", frozenset({scope[2]}))
@@ -223,6 +226,11 @@ fn real_declaration() {}
             allowed = "".join(f"ASF_QA_DETAIL:{k}={v}\n" for k, v in fields.items())
             bad = (f"ASF_QA_DETAIL:memory.source.category={PRIVATE_WIN}\n"
                    f"ASF_QA_DETAIL:pty.bytes={API_KEY}\n"
+                   f"ASF_QA_DETAIL:memory.source.screen_value={API_KEY}\n"
+                   f"ASF_QA_DETAIL:memory.source.screen_field={PRIVATE_UNIX}\n"
+                   "ASF_QA_DETAIL:memory.source.screen_agent_configuration=9\n"
+                   "ASF_QA_DETAIL:memory.source.screen_hash=synthetic_low_entropy_digest\n"
+                   "ASF_QA_DETAIL:memory.source.variable=synthetic_variable_name\n"
                    "ASF_QA_DETAIL:memory.source.fixture_git=21\n"
                    "ASF_QA_DETAIL:pty.slow_overflow=500\n"
                    "ASF_QA_DETAIL:other=secret\n")
@@ -232,6 +240,8 @@ fn real_declaration() {}
             projection = CargoDiagnostics(CHECKOUT, {key: target}, COMMAND).accept(raw).fields()
             self.assertEqual(projection["failedTests"][0]["observations"], fields)
             self.assert_private(json.dumps(projection))
+            self.assertNotIn("synthetic_low_entropy_digest", json.dumps(projection))
+            self.assertNotIn("synthetic_variable_name", json.dumps(projection))
 
     def test_keyboard_diagnostics_require_the_frozen_case_and_allowlisted_values(self):
         fields = {"checkpoint": "editor_focus", "role": "editor", "action": "quick_open",
@@ -314,29 +324,28 @@ fn real_declaration() {}
 
 
 class ReleaseBuildContracts(unittest.TestCase):
-    def test_d8_source_restricts_event_parent_and_workflow_only_diff(self):
+    def test_diagnostic_source_restricts_event_parent_and_workflow_only_diff(self):
         source, base = "a" * 40, "b" * 40
-        environment = {
-            "ASF_D8_PARENT": base,
-            "GITHUB_EVENT_NAME": "push",
-            "GITHUB_REF": "refs/heads/codex/v2-p14-d8-diagnostics",
-            "GITHUB_REPOSITORY_ID": "1331414491",
-            "GITHUB_SHA": source,
-        }
         parent = f"{source} {base}\n".encode()
-        workflow = b".github/workflows/p14-d8.yml\0"
-        with patch.dict(os.environ, environment, clear=True):
-            with patch.object(ci.subprocess, "check_output", side_effect=(parent, workflow)):
-                ci.require_diagnostic_source(source)
-            with patch.object(ci.subprocess, "check_output", side_effect=(parent, workflow + b"Cargo.lock\0")):
-                with self.assertRaises(PrivacyError):
-                    ci.require_diagnostic_source(source)
-            with patch.object(ci.subprocess, "check_output", side_effect=(source.encode(), workflow)):
-                with self.assertRaises(PrivacyError):
-                    ci.require_diagnostic_source(source)
-        with patch.dict(os.environ, {**environment, "GITHUB_EVENT_NAME": "workflow_dispatch"}, clear=True):
-            with self.assertRaises(PrivacyError):
-                ci.require_diagnostic_source(source)
+        for campaign in ("d8", "d9"):
+            environment = {
+                f"ASF_{campaign.upper()}_PARENT": base,
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": f"refs/heads/codex/v2-p14-{campaign}-diagnostics",
+                "GITHUB_REPOSITORY_ID": "1331414491",
+                "GITHUB_SHA": source,
+            }
+            workflow = f".github/workflows/p14-{campaign}.yml\0".encode("ascii")
+            with self.subTest(campaign=campaign), patch.dict(os.environ, environment, clear=True):
+                with patch.object(ci.subprocess, "check_output", side_effect=(parent, workflow)):
+                    ci.require_diagnostic_source(source, campaign)
+                for head, diff in ((parent, workflow + b"Cargo.lock\0"), (source.encode(), workflow)):
+                    with patch.object(ci.subprocess, "check_output", side_effect=(head, diff)):
+                        with self.assertRaises(PrivacyError):
+                            ci.require_diagnostic_source(source, campaign)
+                with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+                    with self.assertRaises(PrivacyError):
+                        ci.require_diagnostic_source(source, campaign)
 
     def test_production_and_release_test_compilation_share_one_environment(self):
         original = {"RUSTFLAGS": "external input", "CARGO_TARGET_DIR": "local-target"}

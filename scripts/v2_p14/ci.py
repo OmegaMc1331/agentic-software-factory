@@ -15,7 +15,8 @@ from tempfile import TemporaryDirectory
 
 import ci_artifacts as artifacts
 from ci_capture import MAX_LOG, capture
-from ci_privacy import JSON_LIMIT, MEMBER_LIMIT, PrivacyError, bounded_read, digest, is_link, parse
+import ci_diagnostic_binary as diagnostic_binary
+from ci_privacy import JSON_LIMIT, PrivacyError, bounded_read, is_link, parse
 from ci_python import checkout_contracts, contract_details, contract_selector
 from ci_results import ANSI, browser_details, classify, count, mode_details, smoke_details
 from ci_resources import sample
@@ -23,6 +24,7 @@ from ci_rust import CargoDiagnostics, checkout_inventory
 import package
 from run import MODES as COMMANDS
 from run import RELEASE_MODES
+from run import tracked_fingerprint
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,21 +32,23 @@ DASHBOARD = ROOT / "apps/dashboard"
 BROWSERS = ("chromium", "firefox", "webkit")
 LINUX = "x86_64-unknown-linux-gnu"
 INTEL_MAC = "x86_64-apple-darwin"
-RUST_MODES = {"rust", "normal", "d8-memory", "d8-pty"} | RELEASE_MODES
+FIREFOX_DIAGNOSTICS = {"d8-firefox": "full", "d9-firefox": "full", "d9-firefox-keyboard": "keyboard"}
+RUST_MODES = {"rust", "normal", "d8-memory", "d8-pty", "d9-memory"} | RELEASE_MODES
 MODES = {
     "frontend": ("BUILD_FAILURE", 1500), "frontend-tests": ("TEST_FAILURE", 1500),
     "contracts": ("TEST_FAILURE", 900), "rust": ("TEST_FAILURE", 6600),
     "normal": ("TEST_FAILURE", 6600), "build": ("BUILD_FAILURE", 6600),
     "embedded-tests": ("TEST_FAILURE", 6600), "embedded-compile": ("BUILD_FAILURE", 5700),
     "d8-memory": ("TEST_FAILURE", 3000), "d8-pty": ("TEST_FAILURE", 4200),
+    "d9-memory": ("TEST_FAILURE", 3300),
 }
 ID = re.compile(r"[a-z][a-z0-9-]{0,39}")
 STEPS = set(MODES) | {
     "install-npm", "npm-ci", "frontend-build", "npm-audit", "dependencies", "host", "native-package",
     "native-smoke", "native-checksum", "assemble", "verify-inventory", "finalize-inventory", "inventory-checksum",
     "playwright-install", "browser", "stage-native", "approve-native", "stage-inventory", "approve-inventory",
-    "browser-unpack", "d8-preflight", "d8-firefox-install", "d8-firefox",
-}
+    "browser-unpack", "d8-preflight", "d8-firefox-install", "d9-preflight", "d9-firefox-install",
+} | set(FIREFOX_DIAGNOSTICS)
 
 
 @dataclass(frozen=True)
@@ -101,8 +105,9 @@ def recipes(private, target, source):
         "inventory-checksum": Run(["sha256sum", "-c", artifacts.CHECKSUMS], "SCREENING_ERROR", cwd=assembled),
         "playwright-install": Run(["npx", "playwright", "install", "--with-deps", *BROWSERS], "DEPENDENCY_FAILURE", 1200, DASHBOARD),
         "d8-firefox-install": Run(["npx", "playwright", "install", "--with-deps", "firefox"], "DEPENDENCY_FAILURE", 1200, DASHBOARD),
+        "d9-firefox-install": Run(["npx", "playwright", "install", "--with-deps", "firefox"], "DEPENDENCY_FAILURE", 1200, DASHBOARD),
         "browser": Run(node("scripts/v2_p13/browser.mjs"), "TEST_FAILURE", 1500),
-        "d8-firefox": Run(node("scripts/v2_p13/browser.mjs"), "TEST_FAILURE", 1500),
+        **{step: Run(node("scripts/v2_p13/browser.mjs"), "TEST_FAILURE", 900) for step in FIREFOX_DIAGNOSTICS},
         **mode_recipes(private, target),
     }
 
@@ -110,8 +115,11 @@ def recipes(private, target, source):
 def project(step, raw, private, source, status, default, targets=None):
     if step in MODES:
         return mode_details(private, step, source, status, default, targets)
-    if step in {"browser", "d8-firefox"}:
+    if step == "browser":
         return browser_details(private / "browser/results.json", status), None
+    if step in FIREFOX_DIAGNOSTICS:
+        details = browser_details(private / step / "results.json", status, FIREFOX_DIAGNOSTICS[step])
+        return details, "PRIVACY_SCREEN_FAILURE" if details.get("assertionCode") == "STAGED_BINARY_REJECTED" else None
     if step == "native-smoke":
         return smoke_details(private / "packaged-smoke.json", source, status), None
     if step == "npm-audit":
@@ -233,11 +241,11 @@ def approve(publish, seal, source, scope):
         out.write("approved=true\n")
 
 
-def require_diagnostic_source(source):
-    """Require the single workflow-only commit on the dedicated D8 branch."""
-    expected = os.environ.get("ASF_D8_PARENT", "")
+def require_diagnostic_source(source, campaign="d8"):
+    """Require the single workflow-only commit for the selected campaign."""
+    expected = os.environ.get(f"ASF_{campaign.upper()}_PARENT", "")
     if (os.environ.get("GITHUB_EVENT_NAME") != "push"
-            or os.environ.get("GITHUB_REF") != "refs/heads/codex/v2-p14-d8-diagnostics"
+            or os.environ.get("GITHUB_REF") != f"refs/heads/codex/v2-p14-{campaign}-diagnostics"
             or os.environ.get("GITHUB_REPOSITORY_ID") != "1331414491"
             or os.environ.get("GITHUB_SHA") != source
             or not re.fullmatch(r"[0-9a-f]{40}", expected)):
@@ -248,7 +256,8 @@ def require_diagnostic_source(source):
     changed = subprocess.check_output(
         ["git", "diff", "--name-only", "-z", expected, source], cwd=ROOT, timeout=15, stderr=subprocess.DEVNULL
     )
-    if parents != [source.encode("ascii"), expected.encode("ascii")] or changed != b".github/workflows/p14-d8.yml\0":
+    if (parents != [source.encode("ascii"), expected.encode("ascii")]
+            or changed != f".github/workflows/p14-{campaign}.yml\0".encode("ascii")):
         raise PrivacyError("Wrong diagnostic ancestry or diff")
 
 
@@ -262,8 +271,8 @@ def run(args, source):
     if step in {"host", "native-package", "native-checksum", "stage-native", "approve-native"} and not target:
         raise PrivacyError("Native target required")
     publish = base / "public"
-    if step == "d8-preflight":
-        require_diagnostic_source(source.commit)
+    if step in {"d8-preflight", "d9-preflight"}:
+        require_diagnostic_source(source.commit, step.split("-")[0])
     elif step == "stage-native":
         artifacts.stage_native(private / "packages", private / "packaged-smoke.json",
                                publish, private / "seal.json", target, source, ROOT, private)
@@ -292,21 +301,21 @@ def run(args, source):
         if step == "assemble":
             artifacts.received_inventory(private / "downloaded", source.commit)
         env = {**os.environ, "ASF_P14_PUBLIC_CI": "1", "PYTHONUTF8": "1", "NO_COLOR": "1"}
-        if step in {"browser", "d8-firefox"}:
-            binary = private / "browser-package/factory"
-            engine = args.engine
-            if step == "d8-firefox":
-                # The diagnostic job builds locally on the checked-out SHA.
-                # It cannot consume a stale archive or publish a package.
-                package.host(LINUX)
-                build = parse(bounded_read(private / "build-results.json", JSON_LIMIT))
-                binary = ROOT / "target/release/factory"
-                if (build.get("sourceCommit") != source.commit or build.get("result") != "PASS"
-                        or build.get("sourceUnchanged") is not True
-                        or build.get("binary", {}).get("sha256") != digest(bounded_read(binary, MEMBER_LIMIT))):
-                    raise PrivacyError("Diagnostic browser build proof is incomplete")
-                engine = "firefox"
-            env.update(ASF_P13_BINARY=str(binary), ASF_P13_OUTPUT=str(private / "browser"), ASF_BROWSER_ENGINE=engine)
+        env.pop("ASF_P13_BINARY_VERIFICATION", None)
+        if step in FIREFOX_DIAGNOSTICS:
+            if target != LINUX:
+                raise diagnostic_binary.StagingError(diagnostic_binary.Failure.EXECUTABLE)
+            with TemporaryDirectory(prefix="diagnostic-binary-", dir=private) as folder:
+                staged = diagnostic_binary.stage(
+                    ROOT, private / "build-results.json", source.commit, tracked_fingerprint(), Path(folder),
+                )
+                env.update(ASF_P13_BINARY=str(staged.path), ASF_P13_BINARY_VERIFICATION=json.dumps(staged.identity),
+                           ASF_P13_OUTPUT=str(private / step), ASF_BROWSER_ENGINE="firefox",
+                           ASF_P13_JOURNEY=FIREFOX_DIAGNOSTICS[step])
+                return execute(step, recipes(private, target, source.commit)[step], private, source.commit, env)
+        if step == "browser":
+            env.update(ASF_P13_BINARY=str(private / "browser-package/factory"),
+                       ASF_P13_OUTPUT=str(private / "browser"), ASF_BROWSER_ENGINE=args.engine, ASF_P13_JOURNEY="full")
         return execute(step, recipes(private, target, source.commit)[step], private, source.commit, env)
     return {"exit": 0, "classification": "PASS"}
 
@@ -329,6 +338,8 @@ def main():
         result = run(args, identity)
     except KeyboardInterrupt:
         result = {"exit": 130, "classification": "INTERRUPTED"}
+    except diagnostic_binary.StagingError as error:
+        result = {"exit": 1, "classification": "PRIVACY_SCREEN_FAILURE", "stageFailure": error.category.value}
     except PrivacyError:
         result = {"exit": 1, "classification": "PRIVACY_SCREEN_FAILURE"}
     except Exception:

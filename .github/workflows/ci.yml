@@ -116,7 +116,7 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             archive: factory-macos-aarch64.tar.gz
-            minutes: 120
+            minutes: 180
           - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: factory-macos-x86_64.tar.gz

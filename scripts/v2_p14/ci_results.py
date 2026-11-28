@@ -130,6 +130,7 @@ KEYBOARD_STAGES = frozenset((
 ))
 KEYBOARD_ROLES = {"search", "editor", "result", "settings", "button", "composer", "none"}
 KEYBOARD_ACTIONS = {"switch_project", "quick_open", "settings", "conversation", "return_project", "notifications", "none"}
+TARGET_LOSS = {"page_closed", "page_crashed", "context_closed", "browser_disconnected"}
 
 
 def keyboard_projection(test):
@@ -145,7 +146,7 @@ def keyboard_projection(test):
     return None
 
 
-def browser_details(file, exit_code):
+def browser_details(file, exit_code, firefox_journey=None):
     receipt = parse(bounded_read(file, JSON_LIMIT))
     states = [test["status"] for test in receipt["tests"]]
     if any(state not in {"PASS", "FAILED"} for state in states):
@@ -159,11 +160,33 @@ def browser_details(file, exit_code):
         if keyboard := keyboard_projection(receipt["tests"][details["failedTestIndex"] - 1]):
             details["keyboard"] = keyboard
     failure = receipt.get("error")
-    if type(failure) is dict and failure.get("code") in {"HTTP_STATUS", "BROWSER_ASSERTION", "BROWSER_EXECUTION"}:
+    if type(failure) is dict and failure.get("code") in {
+        "HTTP_STATUS", "BROWSER_ASSERTION", "BROWSER_EXECUTION", "BROWSER_TARGET_LOST", "STAGED_BINARY_REJECTED",
+    }:
         details["assertionCode"] = failure["code"]
         actual = failure.get("actual")
         if failure["code"] == "HTTP_STATUS" and type(actual) is int and 100 <= actual <= 599:
             details["httpStatus"] = actual
+        lifecycle = failure.get("lifecycle")
+        if failure["code"] == "BROWSER_TARGET_LOST" and type(lifecycle) is str and lifecycle in TARGET_LOSS:
+            details["browserTargetLoss"] = lifecycle
+    if firefox_journey is not None:
+        browser = receipt.get("browser")
+        locked = browser == {"engine": "firefox", "version": "157.0"} and receipt.get("playwrightVersion") == "1.64.1"
+        expected = 11 if firefox_journey == "full" else 3
+        checkpoints = receipt.get("keyboardCheckpoints")
+        if (receipt.get("journey") != firefox_journey or type(checkpoints) is not list
+                or len(checkpoints) > len(KEYBOARD_STAGES)
+                or any(type(item) is not str or item not in KEYBOARD_STAGES for item in checkpoints)
+                or len(checkpoints) != len(set(checkpoints))):
+            raise PrivacyError("Unexpected diagnostic browser report")
+        if not exit_code and (not locked or len(states) != expected or receipt.get("browserTargetLoss") is not None
+                              or receipt["tests"][-1]["name"] != KEYBOARD_CASE
+                              or set(checkpoints) != KEYBOARD_STAGES):
+            raise PrivacyError("Incomplete locked Firefox journey")
+        details.update(journey=firefox_journey, keyboardCheckpoints=checkpoints)
+        if locked:
+            details.update(engine="firefox", browserVersion="157.0", playwrightVersion="1.64.1")
     return details
 
 
