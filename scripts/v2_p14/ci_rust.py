@@ -34,9 +34,15 @@ DETAIL = re.compile(rb"ASF_QA_DETAIL:([a-z0-9._]{1,80})=([a-z0-9_]{1,48})")
 SETTINGS_TEST = ("factory-api", "memory", "settings_are_revisioned_extraction_is_disabled_and_source_reads_use_p05")
 SHUTDOWN_TEST = ("factory-api", "memory", "shutdown_cancels_an_owned_manual_memory_extractor_without_waiting_for_its_timeout")
 SCREENING_TEST = ("factory-api", "memory", "source_screening_classifies_synthetic_matches_without_disclosing_inputs")
+CORE_QUOTA_TEST = ("factory-core", "memory_context", "extractor_quota_is_classified_linked_and_never_automatically_retried")
+CORE_POLICY_TEST = ("factory-core", "memory_context", "extractor_cannot_receive_file_evidence_outside_its_resolved_read_policy")
+CORE_SCREENING_TEST = ("factory-core", "memory_context", "explicit_synthetic_credentials_keep_core_extraction_closed")
 PTY_TEST = ("factory-runtime", "factory_runtime", "tests::slow_terminal_subscriber_does_not_stop_the_pty_or_healthy_stream")
 MEMORY_FIXTURE = frozenset("memory.fixture." + name for name in (
     "tempdir", "application", "git_spawn", "git_status", "register", "open", "auth", "process",
+))
+CORE_FIXTURE = frozenset("core.fixture." + name for name in (
+    "process", "timeout", "tempdir", "capture", "service", "settings",
 ))
 CHECKPOINTS = {
     SETTINGS_TEST:
@@ -53,6 +59,15 @@ CHECKPOINTS = {
     SCREENING_TEST: MEMORY_FIXTURE | {"memory.screening." + name for name in (
         "ordinary", "rejection", "category", "http_contract",
     )},
+    CORE_QUOTA_TEST: CORE_FIXTURE | {"core.quota." + name for name in (
+        "classification", "recorded", "persisted_classification", "link", "duplicate", "retry",
+    )},
+    CORE_POLICY_TEST: CORE_FIXTURE | {f"core.{group}.{name}" for group in ("role", "profile") for name in (
+        "denial", "session", "process", "recorded", "link", "candidates", "allowed", "success",
+    )},
+    CORE_SCREENING_TEST: CORE_FIXTURE | {"core.screening.rejection", "core.screening.no_invocation"},
+    ("factory-runtime", "lifecycle", "p11_resume_selects_current_memory_without_resurrecting_deleted_context"):
+        CORE_FIXTURE,
     ("factory-projects", "projects", "concurrent_registration_and_open_share_one_runtime"):
         {"ownership.concurrent." + name for name in ("live_context", "close", "second_owner", "reopen")},
     ("factory-projects", "projects", "registry_mutations_cannot_relink_or_remove_a_runtime_owned_by_another_manager"):
@@ -87,6 +102,21 @@ SOURCE_DETAIL = {f"memory.source.{field}": rule for field, rule in MEMORY_RESPON
     "memory.source.fixture_git": (0, 1),
     "memory.source.fixture_head": (0, 1),
 }
+CORE_OUTCOMES = frozenset(("ok", "sensitive_source", "sensitive_content", "source_unavailable",
+                           "policy_denied", "provider_quota", "agent_process", "cancelled", "unknown"))
+CORE_SOURCE_SCREEN = {"screen_field": MEMORY_RESPONSE["screen_field"], "screen_environment": (0, 1)}
+CORE_QUOTA_FIELDS = {
+    **CORE_SOURCE_SCREEN, "extractions": (0, 64), "extraction_outcome": CORE_OUTCOMES,
+    **dict.fromkeys(("fixture_ready", "settings_review", "codex_configured", "source_resolved",
+                     "planner_session", "process_started", "failed_record", "provider_limit_recorded",
+                     "session_linked", "already_recorded", "no_retry"), (0, 1)),
+}
+CORE_POLICY_FIELDS = {
+    **CORE_SOURCE_SCREEN, **dict.fromkeys(("denied_outcome", "allowed_outcome"), CORE_OUTCOMES),
+    **dict.fromkeys(("denied_sessions", "denied_candidates", "successful_sessions"), (0, 64)),
+    **dict.fromkeys(("fixture_ready", "settings_review", "denied_source_resolved", "allowed_source_resolved",
+                     "denied_process", "denied_failed_record", "denied_link"), (0, 1)),
+}
 OBSERVATIONS = {
     SETTINGS_TEST: SOURCE_DETAIL,
     SHUTDOWN_TEST: SOURCE_DETAIL | {f"memory.extract.{field}": rule for field, rule in MEMORY_RESPONSE.items()} | {
@@ -96,6 +126,12 @@ OBSERVATIONS = {
             "cancel_requested", "cancel_resolved", "cleanup_confirmed",
         )
     },
+    CORE_QUOTA_TEST: {f"core.quota.{key}": rule for key, rule in CORE_QUOTA_FIELDS.items()},
+    CORE_POLICY_TEST: {f"core.{group}.{key}": rule for group in ("role", "profile")
+                       for key, rule in CORE_POLICY_FIELDS.items()},
+    CORE_SCREENING_TEST: {f"core.screening.{name}": (0, 1) for name in (
+        "settings_review", "content_rejected", "metadata_rejected", "no_invocation",
+    )},
     PTY_TEST: {"pty." + name: (0, 1) for name in (
         "cursor_answered", "start_sent", "resume_sent", "alive_seen", "healthy_overflow", "slow_overflow",
     )} | {"pty.bytes": (0, 16_777_216), "pty.burst_bytes": (0, 16_777_216)},

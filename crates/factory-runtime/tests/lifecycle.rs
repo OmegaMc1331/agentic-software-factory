@@ -6,6 +6,9 @@ use factory_types::{
 };
 use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
 
+#[path = "../../factory-core/tests/support/memory_fixture.rs"]
+mod memory_fixture;
+
 const PROJECT: &str = "p_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SESSION: &str = "s_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -114,6 +117,9 @@ async fn explicit_retry_reserves_safely_settled_failure_without_replaying_histor
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p11_resume_selects_current_memory_without_resurrecting_deleted_context() {
+    if !memory_fixture::in_fixture_process(&[]) {
+        return;
+    }
     use factory_types::memory::*;
     let (temp, runtime, run) = fixture();
     let memory = runtime

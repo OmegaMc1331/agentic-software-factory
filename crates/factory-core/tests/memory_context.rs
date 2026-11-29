@@ -1,5 +1,8 @@
-use factory_core::{AgentEntry, Config, Factory, ProjectExecution, TaskBudget, WorkflowResult};
+use factory_core::{
+    AgentEntry, Config, Factory, FactoryError, ProjectExecution, TaskBudget, WorkflowResult,
+};
 use factory_db::FactoryDb;
+use factory_memory::{Error as MemoryError, SourceScreenField};
 use factory_types::memory::*;
 use std::{
     collections::BTreeMap,
@@ -8,6 +11,10 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
+
+#[path = "support/memory_fixture.rs"]
+mod memory_fixture;
+use memory_fixture::in_fixture_process;
 
 const PROJECT: &str = "p_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SCRIPT: &str = r#"
@@ -115,6 +122,69 @@ fn fixture() -> (tempfile::TempDir, Arc<ProjectExecution>, Factory) {
 fn database(root: &Path) -> FactoryDb {
     FactoryDb::open(&root.join(".factory/db.sqlite3")).unwrap()
 }
+
+fn evidence(group: &str, field: &str, value: impl std::fmt::Display) {
+    eprintln!("ASF_QA_DETAIL:core.{group}.{field}={value}");
+}
+
+fn flag(group: &str, field: &str, observed: bool) {
+    evidence(group, field, u8::from(observed));
+}
+
+fn outcome<T>(group: &str, stage: &str, result: &Result<T, FactoryError>) {
+    let category = match result {
+        Ok(_) => "ok",
+        Err(FactoryError::Memory(MemoryError::SensitiveSource(screen))) => {
+            evidence(group, "screen_field", screen.field.code());
+            flag(group, "screen_environment", screen.environment);
+            "sensitive_source"
+        }
+        Err(FactoryError::Memory(MemoryError::Sensitive)) => "sensitive_content",
+        Err(FactoryError::Memory(MemoryError::RepositorySource(_) | MemoryError::Source)) => {
+            "source_unavailable"
+        }
+        Err(FactoryError::Memory(MemoryError::Policy) | FactoryError::PolicyBlocked(_)) => {
+            "policy_denied"
+        }
+        Err(FactoryError::AgentResourceExhausted(_)) => "provider_quota",
+        Err(FactoryError::AgentProcess(_)) => "agent_process",
+        Err(FactoryError::Cancelled) => "cancelled",
+        Err(_) => "unknown",
+    };
+    evidence(group, stage, category);
+}
+
+fn configure_review(f: &Factory, group: &str) {
+    let service = f
+        .project_memory()
+        .expect("ASF_QA_CHECKPOINT:core.fixture.service");
+    let mut settings = service
+        .settings()
+        .expect("ASF_QA_CHECKPOINT:core.fixture.settings");
+    settings.extraction_mode = ExtractionMode::Review;
+    let saved = service
+        .save_settings(&settings)
+        .expect("ASF_QA_CHECKPOINT:core.fixture.settings");
+    flag(
+        group,
+        "settings_review",
+        saved.extraction_mode == ExtractionMode::Review,
+    );
+}
+
+fn source_probe(f: &Factory, group: &str, field: &str, source: &MemorySource) {
+    let inspected = f
+        .project_memory()
+        .and_then(|service| Ok(service.resolve_source(source, None)?));
+    // The extraction invocation reports a typed screening failure separately.
+    // Report only whether this read-only probe resolved the source and a revision.
+    flag(
+        group,
+        field,
+        inspected.is_ok_and(|source| !source.provenance.source_revision.is_empty()),
+    );
+}
+
 fn memory(f: &Factory) -> ProjectMemory {
     f.project_memory()
         .unwrap()
@@ -151,6 +221,9 @@ fn input(m: &ProjectMemory) -> MemoryInput {
 
 #[test]
 fn actual_command_invocations_receive_current_revision_and_keep_prior_audit_immutable() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let (dir, _context, f) = fixture();
     let m = memory(&f);
     let cancel = AtomicBool::new(false);
@@ -193,6 +266,9 @@ fn actual_command_invocations_receive_current_revision_and_keep_prior_audit_immu
 }
 #[test]
 fn planner_worker_and_read_only_reviewer_receive_audited_memory_through_existing_engine() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let (dir, _context, f) = fixture();
     let m = memory(&f);
     let run = f
@@ -264,18 +340,24 @@ fn planner_worker_and_read_only_reviewer_receive_audited_memory_through_existing
 }
 #[test]
 fn extractor_quota_is_classified_linked_and_never_automatically_retried() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
+    let group = "quota";
     let (dir, context, f) = fixture();
+    flag(group, "fixture_ready", true);
     let mut config = Config::load(dir.path()).unwrap();
     config.agents.get_mut("planner").unwrap().kind = Some(factory_agent::AgentKind::Codex);
     config.write_atomic(dir.path()).unwrap();
     drop(f);
     let f = Factory::open_with_execution(dir.path(), context).unwrap();
-    let mut settings = f.project_memory().unwrap().settings().unwrap();
-    settings.extraction_mode = ExtractionMode::Review;
-    f.project_memory()
-        .unwrap()
-        .save_settings(&settings)
-        .unwrap();
+    configure_review(&f, group);
+    let configured = Config::load(dir.path()).unwrap();
+    flag(
+        group,
+        "codex_configured",
+        configured.agents["planner"].effective_kind() == factory_agent::AgentKind::Codex,
+    );
     std::fs::write(dir.path().join("ARCHITECTURE.md"), "QUOTA_CODEX_FIXTURE").unwrap();
     let root = factory_files_source_root(&f, dir.path());
     let source = MemorySource {
@@ -286,24 +368,69 @@ fn extractor_quota_is_classified_linked_and_never_automatically_retried() {
             revision: None,
         },
     };
-    assert!(matches!(
-        f.extract_project_memory(std::slice::from_ref(&source), &AtomicBool::new(false)),
-        Err(factory_core::FactoryError::AgentResourceExhausted(_))
-    ));
+    source_probe(&f, group, "source_resolved", &source);
+    let first = f.extract_project_memory(std::slice::from_ref(&source), &AtomicBool::new(false));
+    outcome(group, "extraction_outcome", &first);
     let db = database(dir.path());
-    let e = &db.memory_extractions(PROJECT).unwrap()[0];
-    assert!(e
-        .error
-        .as_deref()
-        .unwrap()
-        .starts_with("PROVIDER_USAGE_LIMIT"));
-    assert!(e.agent_session_id.is_some());
-    let count = db.list_agent_sessions(None).unwrap().len();
+    let extractions = db.memory_extractions(PROJECT).unwrap();
+    evidence(group, "extractions", extractions.len());
+    let sessions = db.list_agent_sessions(None).unwrap();
+    flag(
+        group,
+        "planner_session",
+        sessions
+            .iter()
+            .any(|session| session.role == "planner" && session.agent == "planner"),
+    );
+    flag(
+        group,
+        "process_started",
+        sessions.iter().any(|session| {
+            session
+                .output_meta
+                .as_ref()
+                .and_then(|meta| meta.process_id)
+                .is_some()
+        }),
+    );
+    assert!(
+        matches!(first, Err(FactoryError::AgentResourceExhausted(_))),
+        "ASF_QA_CHECKPOINT:core.quota.classification"
+    );
+    let e = extractions
+        .first()
+        .expect("ASF_QA_CHECKPOINT:core.quota.recorded");
+    flag(group, "failed_record", e.state == "failed");
+    assert!(
+        e.error
+            .as_deref()
+            .unwrap()
+            .starts_with("PROVIDER_USAGE_LIMIT"),
+        "ASF_QA_CHECKPOINT:core.quota.persisted_classification"
+    );
+    flag(group, "provider_limit_recorded", true);
+    flag(
+        group,
+        "session_linked",
+        e.agent_session_id
+            .is_some_and(|id| sessions.iter().any(|session| session.id == id)),
+    );
+    assert!(
+        e.agent_session_id.is_some(),
+        "ASF_QA_CHECKPOINT:core.quota.link"
+    );
+    let count = sessions.len();
     let again = f
         .extract_project_memory(&[source], &AtomicBool::new(false))
         .unwrap();
-    assert_eq!(again["state"], "already_recorded");
-    assert_eq!(db.list_agent_sessions(None).unwrap().len(), count);
+    assert_eq!(
+        again["state"], "already_recorded",
+        "ASF_QA_CHECKPOINT:core.quota.duplicate"
+    );
+    flag(group, "already_recorded", true);
+    let after = db.list_agent_sessions(None).unwrap().len();
+    flag(group, "no_retry", after == count);
+    assert_eq!(after, count, "ASF_QA_CHECKPOINT:core.quota.retry");
 }
 fn factory_files_source_root(f: &Factory, root: &Path) -> String {
     let _ = f.project_memory().unwrap();
@@ -314,6 +441,9 @@ fn factory_files_source_root(f: &Factory, root: &Path) -> String {
 }
 #[test]
 fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attempt() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     let (dir, context, f) = fixture();
     let m = memory(&f);
     struct ReleaseGate(std::path::PathBuf);
@@ -425,6 +555,9 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
 
 #[test]
 fn automatic_completion_extracts_once_without_corrupting_mission_on_provider_refusal() {
+    if !in_fixture_process(&[]) {
+        return;
+    }
     for quota in [false, true] {
         let (dir, context, old) = fixture();
         drop(old);
@@ -495,117 +628,223 @@ fn automatic_completion_extracts_once_without_corrupting_mission_on_provider_ref
 
 #[test]
 fn extractor_cannot_receive_file_evidence_outside_its_resolved_read_policy() {
-    for profile_restriction in [false, true] {
-        let (dir, context, old) = fixture();
-        drop(old);
-        std::fs::write(
-            dir.path().join("PUBLIC.md"),
-            "Public database adapter testing convention.",
+    if !in_fixture_process(&[]) {
+        return;
+    }
+    // Use separate fresh fixtures and preserve both variants' observations.
+    // Resuming the first panic keeps a failing assertion fatal to the test.
+    let results = [false, true]
+        .map(|variant| std::panic::catch_unwind(|| check_extractor_read_policy(variant)));
+    for result in results {
+        if let Err(failed) = result {
+            std::panic::resume_unwind(failed);
+        }
+    }
+}
+
+fn check_extractor_read_policy(profile_restriction: bool) {
+    let group = if profile_restriction {
+        "profile"
+    } else {
+        "role"
+    };
+    let (dir, context, old) = fixture();
+    flag(group, "fixture_ready", true);
+    drop(old);
+    std::fs::write(
+        dir.path().join("PUBLIC.md"),
+        "Public database adapter testing convention.",
+    )
+    .unwrap();
+    let restriction = factory_policy::FilesystemPolicy {
+        read: vec!["PUBLIC.md".into()],
+        write: vec![],
+        deny_write: vec![],
+    };
+    if !profile_restriction {
+        let mut config = Config::load(dir.path()).unwrap();
+        config
+            .policies
+            .roles
+            .entry("planner".into())
+            .or_default()
+            .filesystem = Some(restriction.clone());
+        config.write_atomic(dir.path()).unwrap();
+    }
+    if profile_restriction {
+        let f = Factory::open_with_execution(dir.path(), context.clone()).unwrap();
+        f.save_agent_profile(
+            None,
+            None,
+            factory_types::AgentProfileInput {
+                name: "Limited extractor".into(),
+                description: String::new(),
+                provider_adapter_id: "planner".into(),
+                model_id: None,
+                reasoning_effort: None,
+                roles: vec!["planner".into()],
+                instructions: String::new(),
+                permissions: factory_policy::PolicyScope {
+                    filesystem: Some(restriction),
+                    ..Default::default()
+                },
+                max_concurrency: 1,
+                timeout_secs: 30,
+                enabled: true,
+                automatic_delegation: true,
+                preferred: true,
+            },
         )
         .unwrap();
-        let restriction = factory_policy::FilesystemPolicy {
-            read: vec!["PUBLIC.md".into()],
-            write: vec![],
-            deny_write: vec![],
-        };
-        if !profile_restriction {
-            let mut config = Config::load(dir.path()).unwrap();
-            config
-                .policies
-                .roles
-                .entry("planner".into())
-                .or_default()
-                .filesystem = Some(restriction.clone());
-            config.write_atomic(dir.path()).unwrap();
-        }
-        if profile_restriction {
-            let f = Factory::open_with_execution(dir.path(), context.clone()).unwrap();
-            f.save_agent_profile(
-                None,
-                None,
-                factory_types::AgentProfileInput {
-                    name: "Limited extractor".into(),
-                    description: String::new(),
-                    provider_adapter_id: "planner".into(),
-                    model_id: None,
-                    reasoning_effort: None,
-                    roles: vec!["planner".into()],
-                    instructions: String::new(),
-                    permissions: factory_policy::PolicyScope {
-                        filesystem: Some(restriction),
-                        ..Default::default()
-                    },
-                    max_concurrency: 1,
-                    timeout_secs: 30,
-                    enabled: true,
-                    automatic_delegation: true,
-                    preferred: true,
-                },
-            )
-            .unwrap();
-        }
-        let f = Factory::open_with_execution(dir.path(), context).unwrap();
-        let mut settings = f.project_memory().unwrap().settings().unwrap();
-        settings.extraction_mode = ExtractionMode::Review;
-        f.project_memory()
-            .unwrap()
-            .save_settings(&settings)
-            .unwrap();
-        let root = factory_files_source_root(&f, dir.path());
-        let denied = MemorySource {
-            project_id: PROJECT.into(),
-            reference: MemorySourceRef::RepositoryFile {
-                root_id: root.clone(),
-                path: "ARCHITECTURE.md".into(),
-                revision: None,
-            },
-        };
-        let outcome = f.extract_project_memory(&[denied], &AtomicBool::new(false));
-        assert!(
-            matches!(
-                outcome,
-                Err(factory_core::FactoryError::Memory(
-                    factory_memory::Error::Policy
-                ))
-            ),
-            "denied file reached the extractor: {outcome:?}"
-        );
-        let db = database(dir.path());
-        let sessions = db.list_agent_sessions(None).unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].status, "failed");
-        assert!(sessions[0]
+    }
+    let f = Factory::open_with_execution(dir.path(), context).unwrap();
+    configure_review(&f, group);
+    let root = factory_files_source_root(&f, dir.path());
+    let denied = MemorySource {
+        project_id: PROJECT.into(),
+        reference: MemorySourceRef::RepositoryFile {
+            root_id: root.clone(),
+            path: "ARCHITECTURE.md".into(),
+            revision: None,
+        },
+    };
+    source_probe(&f, group, "denied_source_resolved", &denied);
+    let denied = f.extract_project_memory(&[denied], &AtomicBool::new(false));
+    outcome(group, "denied_outcome", &denied);
+    let db = database(dir.path());
+    let sessions = db.list_agent_sessions(None).unwrap();
+    let extractions = db.memory_extractions(PROJECT).unwrap();
+    evidence(group, "denied_sessions", sessions.len());
+    flag(
+        group,
+        "denied_process",
+        sessions.iter().any(|session| {
+            session
+                .output_meta
+                .as_ref()
+                .and_then(|meta| meta.process_id)
+                .is_some()
+        }),
+    );
+    flag(
+        group,
+        "denied_failed_record",
+        extractions.first().is_some_and(|row| row.state == "failed"),
+    );
+    let candidates = db.memory_candidates(PROJECT, None).unwrap().0;
+    evidence(group, "denied_candidates", candidates.len());
+    assert!(
+        matches!(denied, Err(FactoryError::Memory(MemoryError::Policy))),
+        "ASF_QA_CHECKPOINT:core.{group}.denial"
+    );
+    assert_eq!(sessions.len(), 1, "ASF_QA_CHECKPOINT:core.{group}.session");
+    assert_eq!(
+        sessions[0].status, "failed",
+        "ASF_QA_CHECKPOINT:core.{group}.session"
+    );
+    assert!(
+        sessions[0]
             .output_meta
             .as_ref()
             .and_then(|m| m.process_id)
-            .is_none());
-        assert!(sessions[0].stdout.as_deref().unwrap_or("").is_empty());
-        assert_eq!(db.memory_extractions(PROJECT).unwrap()[0].state, "failed");
-        assert_eq!(
-            db.memory_extractions(PROJECT).unwrap()[0].agent_session_id,
-            Some(sessions[0].id)
-        );
-        assert!(db.memory_candidates(PROJECT, None).unwrap().0.is_empty());
-        let allowed = MemorySource {
-            project_id: PROJECT.into(),
-            reference: MemorySourceRef::RepositoryFile {
-                root_id: root,
-                path: "PUBLIC.md".into(),
-                revision: None,
-            },
-        };
-        let outcome = f.extract_project_memory(&[allowed], &AtomicBool::new(false));
-        assert!(
-            outcome.is_ok(),
-            "allowed source was rejected (profile restriction {profile_restriction}): {outcome:?}"
-        );
-        assert_eq!(
-            db.list_agent_sessions(None)
-                .unwrap()
-                .iter()
-                .filter(|s| s.status == "success")
-                .count(),
-            1
-        );
+            .is_none(),
+        "ASF_QA_CHECKPOINT:core.{group}.process"
+    );
+    assert!(
+        sessions[0].stdout.as_deref().unwrap_or("").is_empty(),
+        "ASF_QA_CHECKPOINT:core.{group}.process"
+    );
+    assert_eq!(
+        extractions[0].state, "failed",
+        "ASF_QA_CHECKPOINT:core.{group}.recorded"
+    );
+    flag(
+        group,
+        "denied_link",
+        extractions[0].agent_session_id == Some(sessions[0].id),
+    );
+    assert_eq!(
+        extractions[0].agent_session_id,
+        Some(sessions[0].id),
+        "ASF_QA_CHECKPOINT:core.{group}.link"
+    );
+    assert!(
+        candidates.is_empty(),
+        "ASF_QA_CHECKPOINT:core.{group}.candidates"
+    );
+    let allowed = MemorySource {
+        project_id: PROJECT.into(),
+        reference: MemorySourceRef::RepositoryFile {
+            root_id: root,
+            path: "PUBLIC.md".into(),
+            revision: None,
+        },
+    };
+    source_probe(&f, group, "allowed_source_resolved", &allowed);
+    let allowed = f.extract_project_memory(&[allowed], &AtomicBool::new(false));
+    outcome(group, "allowed_outcome", &allowed);
+    assert!(allowed.is_ok(), "ASF_QA_CHECKPOINT:core.{group}.allowed");
+    let successes = db
+        .list_agent_sessions(None)
+        .unwrap()
+        .iter()
+        .filter(|s| s.status == "success")
+        .count();
+    evidence(group, "successful_sessions", successes);
+    assert_eq!(successes, 1, "ASF_QA_CHECKPOINT:core.{group}.success");
+}
+
+#[test]
+fn explicit_synthetic_credentials_keep_core_extraction_closed() {
+    if !in_fixture_process(&[
+        ("ASF_FIXTURE_SOURCE_TEST_TOKEN", "repository_file"),
+        ("ASF_FIXTURE_CONTENT_TEST_TOKEN", "QUOTA_CODEX_FIXTURE"),
+    ]) {
+        return;
     }
+    let (dir, _context, f) = fixture();
+    configure_review(&f, "screening");
+    let source = MemorySource {
+        project_id: PROJECT.into(),
+        reference: MemorySourceRef::RepositoryFile {
+            root_id: factory_files_source_root(&f, dir.path()),
+            path: "ARCHITECTURE.md".into(),
+            revision: None,
+        },
+    };
+    for (label, text, field) in [
+        (
+            "content_rejected",
+            "QUOTA_CODEX_FIXTURE",
+            SourceScreenField::RepositoryContent,
+        ),
+        (
+            "metadata_rejected",
+            "Ordinary fixture text.",
+            SourceScreenField::Metadata,
+        ),
+    ] {
+        std::fs::write(dir.path().join("ARCHITECTURE.md"), text).unwrap();
+        let screened =
+            f.extract_project_memory(std::slice::from_ref(&source), &AtomicBool::new(false));
+        assert!(
+            matches!(
+                screened,
+                Err(FactoryError::Memory(MemoryError::SensitiveSource(screen)))
+                if screen.field == field && screen.registered_value && screen.environment
+            ),
+            "ASF_QA_CHECKPOINT:core.screening.rejection"
+        );
+        flag("screening", label, true);
+    }
+    let db = database(dir.path());
+    assert!(
+        db.list_agent_sessions(None).unwrap().is_empty(),
+        "ASF_QA_CHECKPOINT:core.screening.no_invocation"
+    );
+    assert!(
+        db.memory_extractions(PROJECT).unwrap().is_empty(),
+        "ASF_QA_CHECKPOINT:core.screening.no_invocation"
+    );
+    flag("screening", "no_invocation", true);
 }
