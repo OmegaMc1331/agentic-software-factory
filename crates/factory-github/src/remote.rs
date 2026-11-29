@@ -1,7 +1,7 @@
 //! Resolving the GitHub repository from a project's Git remotes.
 //!
-//! The repository is *only* ever derived from `git remote -v` output — never
-//! guessed from folder names. HTTPS and SSH GitHub remotes are supported.
+//! The repository comes from the project's own configured Git remotes.
+//! HTTPS and SSH GitHub remotes are supported.
 
 use std::path::Path;
 use std::time::Duration;
@@ -132,11 +132,25 @@ fn validate_slug(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lists `(name, raw url)` pairs for configured remotes. Raw config values
-/// are read (not `git remote -v`) so URL rewrite rules such as
-/// `url.<local>.insteadOf` cannot mask the real GitHub remote.
+/// Lists the raw remote URLs declared by the repository or its worktree.
+/// Git's config scopes exclude inherited remotes. Reading raw values preserves
+/// repository identity when URL rewrites change the effective transport.
 pub fn list_remotes(root: &Path) -> Result<Vec<(String, String)>> {
-    let output = run_read_git(root, &["config", "--get-regexp", r"^remote\..*\.url$"])?;
+    let output = run_read_git(
+        root,
+        &[
+            "config",
+            "--null",
+            "--show-scope",
+            "--get-regexp",
+            r"^remote\..*\.url$",
+        ],
+    )?;
+    if output.stdout_truncated {
+        return Err(GitHubError::Git(
+            "Remote configuration exceeds the read bound".into(),
+        ));
+    }
     // `--get-regexp` exits 1 when nothing matches: a repo with no remotes.
     if !output.success() && output.status.code() != Some(1) {
         return Err(GitHubError::Git(format!(
@@ -144,12 +158,23 @@ pub fn list_remotes(root: &Path) -> Result<Vec<(String, String)>> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    parse_project_remotes(&output.stdout)
+}
+
+fn parse_project_remotes(data: &[u8]) -> Result<Vec<(String, String)>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = String::from_utf8_lossy(data);
+    let malformed = || GitHubError::Git("Malformed scoped remote configuration".into());
+    let mut entries = out.strip_suffix('\0').ok_or_else(malformed)?.split('\0');
     let mut remotes = Vec::new();
-    for line in out.lines() {
-        let Some((key, url)) = line.trim().split_once(' ') else {
+    while let Some(scope) = entries.next() {
+        let entry = entries.next().ok_or_else(malformed)?;
+        if !matches!(scope, "local" | "worktree") {
             continue;
-        };
+        }
+        let (key, url) = entry.split_once('\n').ok_or_else(malformed)?;
         let Some(name) = key
             .strip_prefix("remote.")
             .and_then(|rest| rest.strip_suffix(".url"))
@@ -254,6 +279,34 @@ pub fn remote_branch_exists(root: &Path, remote: &str, branch: &str) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_remotes_are_owned_by_the_repository_or_worktree() {
+        let config = concat!(
+            "system\0remote.origin.url\nhttps://github.com/fixture/system.git\0",
+            "global\0remote.origin.url\nhttps://github.com/fixture/global.git\0",
+            "local\0remote.origin.url\nhttps://github.com/fixture/own.git\0",
+            "worktree\0remote.upstream.url\nhttps://github.com/fixture/worktree.git\0",
+            "command\0remote.origin.url\nhttps://github.com/fixture/inherited.git\0",
+        );
+        assert_eq!(
+            parse_project_remotes(config.as_bytes()).unwrap(),
+            [
+                ("origin".into(), "https://github.com/fixture/own.git".into()),
+                (
+                    "upstream".into(),
+                    "https://github.com/fixture/worktree.git".into()
+                ),
+            ]
+        );
+        assert!(parse_project_remotes(b"local\0remote.origin.url\nmissing-terminator").is_err());
+        assert!(parse_project_remotes(b"worktree\0").is_err());
+        assert!(
+            parse_project_remotes(b"global\0remote.origin.url\nignored\0")
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn parses_https_remotes() {

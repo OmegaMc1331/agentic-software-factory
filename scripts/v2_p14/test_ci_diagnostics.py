@@ -17,7 +17,10 @@ import run as qualifier
 from ci_privacy import PrivacyError, digest
 from ci_python import contract_details, contract_selector
 from ci_results import keyboard_projection, KEYBOARD_CASE, mode_details
-from ci_rust import CargoDiagnostics, PTY_TEST, SETTINGS_TEST, Target, absolute, declared_tests, target_key, unit_tests
+from ci_rust import (
+    CargoDiagnostics, ISOLATION_TEST, POWERSHELL_TEST, PTY_TEST, SETTINGS_TEST, Target, absolute,
+    declared_tests, target_key, unit_tests,
+)
 from run import MODES
 from test_ci_privacy import API_KEY, PRIVATE_UNIX, PRIVATE_WIN, SOURCE
 
@@ -219,6 +222,10 @@ fn real_declaration() {}
                              "memory.source.screen_environment": 1, "memory.source.screen_known_value": 1,
                              "memory.source.screen_token_prefix": 0}),
             (PTY_TEST, {"pty.burst_bytes": 2293760, "pty.healthy_overflow": 0}),
+            (POWERSHELL_TEST, {"ide.ps.cursor_queries": 2, "ide.ps.cursor_responses": 1,
+                               "ide.ps.failure": "cursor_write", "ide.ps.ready": 0}),
+            (ISOLATION_TEST, {"isolation.delivery_a_status": 403, "isolation.close_b": 1,
+                              "isolation.deleted_status": 404, "isolation.runs": 2}),
         ):
             target = Target(scope[0], scope[1], "test", frozenset({scope[2]}))
             metadata = {**TARGET, "name": target.name}
@@ -233,6 +240,13 @@ fn real_declaration() {}
                    "ASF_QA_DETAIL:memory.source.variable=synthetic_variable_name\n"
                    "ASF_QA_DETAIL:memory.source.fixture_git=21\n"
                    "ASF_QA_DETAIL:pty.slow_overflow=500\n"
+                   f"ASF_QA_DETAIL:ide.ps.terminal_output={API_KEY}\n"
+                   f"ASF_QA_DETAIL:ide.ps.failure={PRIVATE_WIN}\n"
+                   "ASF_QA_DETAIL:ide.ps.cursor_queries=4097\n"
+                   "ASF_QA_DETAIL:ide.ps.startup_ms=90000\n"
+                   "ASF_QA_DETAIL:isolation.delivery_a_status=3999\n"
+                   f"ASF_QA_DETAIL:isolation.http_body={PRIVATE_UNIX}\n"
+                   "ASF_QA_DETAIL:isolation.mcp_config_b=arbitrary_string\n"
                    "ASF_QA_DETAIL:other=secret\n")
             raw = (compiled().replace(b'"name": "fixture"', f'"name": "{target.name}"'.encode())
                    + start(1) + f"test {scope[2]} ... FAILED\nfailures:\n---- {scope[2]} stdout ----\n".encode()

@@ -919,13 +919,34 @@ async fn one_tcp_server_scopes_conpty_websockets_sse_resize_reconnect_and_termin
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_grants_delivery_and_deleted_projects_never_fall_back_to_another_project() {
     use factory_types::ToolGrant;
-    let fixture = Fixture::new();
-    let client = fixture.client().await;
-    let a = fixture.app.projects.context(&fixture.aid).unwrap();
-    let b = fixture.app.projects.context(&fixture.bid).unwrap();
-    for (context, label) in [(&a, "A"), (&b, "B")] {
-        context.db.lock().unwrap().create_run(label, None).unwrap();
+
+    fn detail(stage: &str, value: impl std::fmt::Display) {
+        eprintln!("ASF_QA_DETAIL:isolation.{stage}={value}");
     }
+    fn require(ok: bool, stage: &str) {
+        assert!(ok, "ASF_QA_CHECKPOINT:isolation.{stage}");
+        detail(stage, 1);
+    }
+    fn result<T, E>(value: Result<T, E>, stage: &str) -> T {
+        value.unwrap_or_else(|_| panic!("ASF_QA_CHECKPOINT:isolation.{stage}"))
+    }
+
+    detail("fixture_started", 1);
+    let fixture = Fixture::new();
+    detail("fixture", 1);
+    require(fixture.aid != fixture.bid, "distinct_projects");
+    let client = fixture.client().await;
+    detail("client", 1);
+    let a = result(fixture.app.projects.context(&fixture.aid), "context_a");
+    detail("context_a", 1);
+    let b = result(fixture.app.projects.context(&fixture.bid), "context_b");
+    detail("context_b", 1);
+    for (context, label) in [(&a, "A"), (&b, "B")] {
+        let db = result(context.db.lock(), "runs");
+        let run = result(db.create_run(label, None), "runs");
+        assert!(run.id == 1, "ASF_QA_CHECKPOINT:isolation.runs");
+    }
+    detail("runs", 2);
     let grant = ToolGrant {
         id: "grant-a".into(),
         token_hash: "hash-a".into(),
@@ -940,51 +961,83 @@ async fn mcp_grants_delivery_and_deleted_projects_never_fall_back_to_another_pro
         expires_at: "2099-01-01T00:00:00Z".into(),
         revoked_at: None,
     };
-    a.db.lock().unwrap().insert_tool_grant(&grant).unwrap();
-    assert!(b
-        .db
-        .lock()
-        .unwrap()
-        .get_tool_grant_by_hash("hash-a")
-        .unwrap()
-        .is_none());
-    for (root, label, scope) in [(&fixture.a, "A", true), (&fixture.b, "B", false)] {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args([
-                "remote",
-                "add",
-                "origin",
-                &format!("https://github.com/fixture/{label}.git"),
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+    result(
+        result(a.db.lock(), "grant_a").insert_tool_grant(&grant),
+        "grant_a",
+    );
+    detail("grant_a", 1);
+    let other_grant = result(
+        result(b.db.lock(), "grant_b").get_tool_grant_by_hash("hash-a"),
+        "grant_b",
+    );
+    require(other_grant.is_none(), "grant_b");
+    for (root, label, scope, remote_stage, http_stage, repository_stage) in [
+        (
+            &fixture.a,
+            "A",
+            true,
+            "remote_a",
+            "delivery_a_status",
+            "delivery_a_repo",
+        ),
+        (
+            &fixture.b,
+            "B",
+            false,
+            "remote_b",
+            "delivery_b_status",
+            "delivery_b_repo",
+        ),
+    ] {
+        let output = result(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args([
+                    "remote",
+                    "add",
+                    "origin",
+                    &format!("https://github.com/fixture/{label}.git"),
+                ])
+                .output(),
+            remote_stage,
+        );
+        require(output.status.success(), remote_stage);
         let (status, delivery) = client
             .request("GET", &fixture.route(scope, "runs/1/delivery"), Value::Null)
             .await;
-        assert_eq!(status, StatusCode::OK, "{delivery}");
-        assert_eq!(
-            delivery["repository"]["repository"],
-            format!("fixture/{label}")
+        detail(http_stage, status.as_u16());
+        assert!(
+            status == StatusCode::OK,
+            "ASF_QA_CHECKPOINT:isolation.{http_stage}"
+        );
+        require(
+            delivery["repository"]["repository"] == format!("fixture/{label}"),
+            repository_stage,
         );
     }
-    let before = std::fs::read(fixture.b.join(".factory/config.toml")).unwrap();
+    let config_b = fixture.b.join(".factory/config.toml");
+    let before = result(std::fs::read(&config_b), "mcp_config_b");
     let response=client.request("POST",&fixture.route(true,"mcp/servers"),json!({"id":"local_a","transport":"stdio","command":"not-executed","args":[],"env":{},"timeout_ms":100,"discovery_timeout_ms":100,"max_response_bytes":4096,"max_concurrency":1})).await;
-    assert_eq!(response.0, StatusCode::CREATED, "{}", response.1);
-    assert_eq!(
-        std::fs::read(fixture.b.join(".factory/config.toml")).unwrap(),
-        before
+    detail("mcp_register_status", response.0.as_u16());
+    assert!(
+        response.0 == StatusCode::CREATED,
+        "ASF_QA_CHECKPOINT:isolation.mcp_register_status"
     );
-    assert_eq!(
-        client
-            .request("GET", &fixture.route(false, "mcp/servers"), Value::Null)
-            .await
-            .1,
-        json!([])
+    require(
+        result(std::fs::read(config_b), "mcp_config_b") == before,
+        "mcp_config_b",
     );
-    for scope in [true, false] {
+    let (status, servers_b) = client
+        .request("GET", &fixture.route(false, "mcp/servers"), Value::Null)
+        .await;
+    detail("mcp_list_status", status.as_u16());
+    assert!(
+        status == StatusCode::OK,
+        "ASF_QA_CHECKPOINT:isolation.mcp_list_status"
+    );
+    require(servers_b == json!([]), "mcp_list_b");
+    for (scope, stage) in [(true, "delivery_a_denied"), (false, "delivery_b_denied")] {
         let (status, _) = client
             .request(
                 "POST",
@@ -992,23 +1045,43 @@ async fn mcp_grants_delivery_and_deleted_projects_never_fall_back_to_another_pro
                 json!({"title":"must not publish"}),
             )
             .await;
-        assert!(!status.is_success());
+        detail(stage, status.as_u16());
+        assert!(!status.is_success(), "ASF_QA_CHECKPOINT:isolation.{stage}");
     }
+    require(
+        a.runtime.is_idle() && b.runtime.is_idle(),
+        "idle_before_close",
+    );
     drop(a);
     drop(b);
-    fixture.app.projects.close(&fixture.bid).unwrap();
-    fixture.app.projects.remove(&fixture.bid).unwrap();
-    assert_eq!(
-        client
-            .request("GET", &fixture.route(false, "runs/1"), Value::Null)
-            .await
-            .0,
-        StatusCode::NOT_FOUND
+    detail("contexts_released", 1);
+    result(fixture.app.projects.close(&fixture.bid), "close_b");
+    detail("close_b", 1);
+    result(fixture.app.projects.remove(&fixture.bid), "remove_b");
+    detail("remove_b", 1);
+    let (deleted, _) = client
+        .request("GET", &fixture.route(false, "runs/1"), Value::Null)
+        .await;
+    detail("deleted_status", deleted.as_u16());
+    assert!(
+        deleted == StatusCode::NOT_FOUND,
+        "ASF_QA_CHECKPOINT:isolation.deleted_status"
     );
-    assert_eq!(
-        client.request("GET", "/api/runs/1", Value::Null).await.1["run"]["objective"],
-        "A"
+    let (scoped_status, scoped) = client
+        .request("GET", &fixture.route(true, "runs/1"), Value::Null)
+        .await;
+    require(
+        scoped_status == StatusCode::OK && scoped["run"]["objective"] == "A",
+        "scoped_a",
     );
+    let (legacy_status, legacy) = client.request("GET", "/api/runs/1", Value::Null).await;
+    require(
+        legacy_status == StatusCode::OK && legacy["run"]["objective"] == "A",
+        "default_a",
+    );
+    drop(client);
+    result(fixture.app.projects.close(&fixture.aid), "cleanup");
+    detail("cleanup", 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -38,6 +38,22 @@ CORE_QUOTA_TEST = ("factory-core", "memory_context", "extractor_quota_is_classif
 CORE_POLICY_TEST = ("factory-core", "memory_context", "extractor_cannot_receive_file_evidence_outside_its_resolved_read_policy")
 CORE_SCREENING_TEST = ("factory-core", "memory_context", "explicit_synthetic_credentials_keep_core_extraction_closed")
 PTY_TEST = ("factory-runtime", "factory_runtime", "tests::slow_terminal_subscriber_does_not_stop_the_pty_or_healthy_stream")
+POWERSHELL_TEST = ("factory-ide", "services", "native_powershell_starts_with_filtered_os_environment")
+ISOLATION_TEST = ("factory-api", "multi_project", "mcp_grants_delivery_and_deleted_projects_never_fall_back_to_another_project")
+POWERSHELL_SUCCESS = frozenset((
+    "fixture", "executable", "profile", "root", "created", "child", "subscribed", "snapshot",
+    "ready", "command_sent", "command_completed", "proof", "content", "credential_filtered", "stopped", "cleanup",
+))
+ISOLATION_SUCCESS = frozenset((
+    "fixture_started", "fixture", "distinct_projects", "client", "context_a", "context_b", "grant_a", "grant_b",
+    "remote_a", "remote_b", "delivery_a_repo", "delivery_b_repo", "mcp_config_b", "mcp_list_b",
+    "idle_before_close", "contexts_released", "close_b", "remove_b", "scoped_a", "default_a", "cleanup",
+))
+ISOLATION_STATUSES = {
+    "delivery_a_status": 200, "delivery_b_status": 200, "mcp_register_status": 201,
+    "mcp_list_status": 200, "deleted_status": 404,
+}
+ISOLATION_DENIALS = ("delivery_a_denied", "delivery_b_denied")
 MEMORY_FIXTURE = frozenset("memory.fixture." + name for name in (
     "tempdir", "application", "git_spawn", "git_status", "register", "open", "auth", "process",
 ))
@@ -45,6 +61,12 @@ CORE_FIXTURE = frozenset("core.fixture." + name for name in (
     "process", "timeout", "tempdir", "capture", "service", "settings",
 ))
 CHECKPOINTS = {
+    POWERSHELL_TEST: {"ide.ps." + name for name in (
+        "executable", "profile", "root", "start", "child", "subscribe", "ready", "command", "completion",
+        "proof", "content", "stop", "cleanup",
+    )},
+    ISOLATION_TEST: {"isolation." + name for name in ISOLATION_SUCCESS | ISOLATION_STATUSES.keys()
+                     | set(ISOLATION_DENIALS) | {"runs"}},
     SETTINGS_TEST:
         MEMORY_FIXTURE | {"memory.settings." + name for name in (
             "read", "default", "disabled", "update", "revision", "stale", "context",
@@ -118,6 +140,18 @@ CORE_POLICY_FIELDS = {
                      "denied_process", "denied_failed_record", "denied_link"), (0, 1)),
 }
 OBSERVATIONS = {
+    POWERSHELL_TEST: {"ide.ps." + key: rule for key, rule in {
+        **dict.fromkeys(POWERSHELL_SUCCESS | {"parent_sentinel"}, (0, 1)),
+        **dict.fromkeys(("startup_ms", "command_ms", "cleanup_ms"), (0, 60_000)),
+        "cursor_queries": (0, 4096), "cursor_responses": (0, 4096),
+        "failure": frozenset(("child_exited", "subscribe_failed", "cursor_write", "cursor_limit", "stream_closed",
+                              "marker_timeout", "command_write", "missing_file", "invalid_file", "unknown")),
+    }.items()},
+    ISOLATION_TEST: {"isolation." + key: rule for key, rule in {
+        **dict.fromkeys(ISOLATION_SUCCESS, (0, 1)),
+        **dict.fromkeys((*ISOLATION_STATUSES, *ISOLATION_DENIALS), (100, 599)),
+        "runs": (0, 2),
+    }.items()},
     SETTINGS_TEST: SOURCE_DETAIL,
     SHUTDOWN_TEST: SOURCE_DETAIL | {f"memory.extract.{field}": rule for field, rule in MEMORY_RESPONSE.items()} | {
         "memory.ready." + name: (0, 1) for name in (

@@ -6,6 +6,54 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+#[path = "support/terminal_stream.rs"]
+mod terminal_stream;
+
+#[cfg(windows)]
+use terminal_stream::{Progress, TerminalStream};
+
+#[cfg(windows)]
+#[derive(Default)]
+struct TerminalProbe {
+    stream: TerminalStream,
+    queries: usize,
+    responses: usize,
+}
+
+#[cfg(windows)]
+impl TerminalProbe {
+    async fn wait_for(
+        &mut self,
+        process: &factory_runtime::DevelopmentTerminal,
+        subscription: &mut factory_runtime::TerminalSubscription,
+        marker: &[u8],
+    ) -> Result<(), &'static str> {
+        let snapshot = std::mem::take(&mut subscription.snapshot);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut bytes = Some(Arc::<[u8]>::from(snapshot));
+            loop {
+                let (queries, progress) = self.stream.observe(bytes.as_deref(), marker);
+                self.queries += queries;
+                if self.queries > 4096 {
+                    return Err("cursor_limit");
+                }
+                for _ in 0..queries {
+                    process.write(b"\x1b[1;1R").map_err(|_| "cursor_write")?;
+                    self.responses += 1;
+                }
+                match progress {
+                    Progress::Marker => return Ok(()),
+                    Progress::Closed => return Err("stream_closed"),
+                    Progress::Waiting => bytes = subscription.receiver.recv().await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| "marker_timeout")?
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     ide: IdeManager,
@@ -154,22 +202,10 @@ async fn native_development_terminal_io_resize_reconnect_and_cleanup() {
         .process
         .write(b"echo __ASF_P06_NATIVE__\r\n")
         .unwrap();
-    let output = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = subscriber.receiver.recv().await {
-            bytes.extend_from_slice(&chunk);
-            if chunk.windows(4).any(|window| window == b"\x1b[6n") {
-                terminal.process.write(b"\x1b[1;1R").unwrap();
-            }
-            if String::from_utf8_lossy(&bytes).contains("__ASF_P06_NATIVE__") {
-                break;
-            }
-        }
-        bytes
-    })
-    .await
-    .expect("native ConPTY did not return the controlled marker");
-    assert!(String::from_utf8_lossy(&output).contains("__ASF_P06_NATIVE__"));
+    TerminalProbe::default()
+        .wait_for(&terminal.process, &mut subscriber, b"__ASF_P06_NATIVE__")
+        .await
+        .expect("native ConPTY did not return the controlled marker");
     drop(subscriber);
     let reconnected = terminal.process.subscribe().unwrap();
     assert!(!reconnected.snapshot.is_empty());
@@ -284,41 +320,114 @@ fn root_uri_and_debug_configuration_refuse_escape_and_attach() {
 #[cfg(windows)]
 #[tokio::test]
 async fn native_powershell_starts_with_filtered_os_environment() {
+    fn detail(name: &str, value: impl std::fmt::Display) {
+        eprintln!("ASF_QA_DETAIL:ide.ps.{name}={value}");
+    }
+
     let f = Fixture::new();
-    let profile:ToolProfile=serde_json::from_value(json!({"id":"powershell","name":"PowerShell","kind":"shell","executable":PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/WindowsPowerShell/v1.0/powershell.exe"),"arguments":["-NoLogo","-NoProfile"],"languages":[],"enabled":true})).unwrap();
-    f.ide.approve_profile(profile, true).unwrap();
+    detail("fixture", 1);
+    let executable =
+        PathBuf::from(std::env::var_os("SystemRoot").expect("ASF_QA_CHECKPOINT:ide.ps.executable"))
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    assert!(executable.is_file(), "ASF_QA_CHECKPOINT:ide.ps.executable");
+    detail("executable", 1);
+    // Split markers in command text so the console cannot satisfy the probe by echoing input.
+    let profile: ToolProfile = serde_json::from_value(json!({
+        "id": "powershell", "name": "PowerShell", "kind": "shell", "executable": executable,
+        "arguments": ["-NoLogo", "-NoProfile", "-NoExit", "-Command",
+            "[Console]::WriteLine('__ASF_P06_' + 'PS_READY__')"],
+        "languages": [], "enabled": true
+    }))
+    .expect("ASF_QA_CHECKPOINT:ide.ps.profile");
+    f.ide
+        .approve_profile(profile, true)
+        .unwrap_or_else(|_| panic!("ASF_QA_CHECKPOINT:ide.ps.profile"));
+    detail("profile", 1);
+    let authorized = f
+        .ide
+        .files
+        .process_root(&f.root_id)
+        .ok()
+        .zip(f.root.canonicalize().ok());
+    assert!(
+        authorized.is_some_and(|(resolved, expected)| resolved == expected),
+        "ASF_QA_CHECKPOINT:ide.ps.root"
+    );
+    detail("root", 1);
+    let started = Instant::now();
     let info = f
         .ide
         .start_terminal(&f.root_id, "powershell", true, 100, 28)
-        .unwrap();
-    let terminal = f.ide.terminal(&info.id).unwrap();
-    let mut subscriber = terminal.process.subscribe().unwrap();
-    terminal.process.write(b"Set-Content -LiteralPath terminal-proof.txt -Value '__ASF_P06_NATIVE__'; Get-Content -LiteralPath terminal-proof.txt\r\n").unwrap();
-    let mut collected = String::from_utf8_lossy(&subscriber.snapshot).to_string();
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(chunk) = subscriber.receiver.recv().await {
-            collected.push_str(&String::from_utf8_lossy(&chunk));
-            if chunk.windows(4).any(|window| window == b"\x1b[6n") {
-                terminal.process.write(b"\x1b[1;1R").unwrap();
-            }
-            if f.root.join("terminal-proof.txt").is_file() {
-                return true;
-            }
+        .unwrap_or_else(|_| panic!("ASF_QA_CHECKPOINT:ide.ps.start"));
+    detail("created", 1);
+    let terminal = f
+        .ide
+        .terminal(&info.id)
+        .unwrap_or_else(|_| panic!("ASF_QA_CHECKPOINT:ide.ps.child"));
+    let process = &terminal.process;
+    let mut probe = TerminalProbe::default();
+    detail(
+        "parent_sentinel",
+        u8::from(std::env::var_os("ASF_R11_POWERSHELL_SYNTHETIC_TOKEN").is_some()),
+    );
+    let command_result = async {
+        if info.pid == 0 || process.exit_code().is_some() {
+            return Err(("child", "child_exited"));
         }
-        false
+        detail("child", 1);
+        let mut subscriber = process.subscribe().map_err(|_| ("subscribe", "subscribe_failed"))?;
+        detail("subscribed", 1);
+        detail("snapshot", 1);
+        probe.wait_for(process, &mut subscriber, b"__ASF_P06_PS_READY__")
+            .await.map_err(|error| ("ready", error))?;
+        detail("ready", 1);
+        detail("startup_ms", started.elapsed().as_millis());
+
+        let command_time = Instant::now();
+        process.write(concat!(
+            "if (-not (Test-Path Env:ASF_R11_POWERSHELL_SYNTHETIC_TOKEN)) { ",
+            "Set-Content -LiteralPath terminal-proof.txt -Value '__ASF_P06_NATIVE__' -ErrorAction Stop; ",
+            "Get-Content -LiteralPath terminal-proof.txt -ErrorAction Stop; ",
+            "[Console]::WriteLine('__ASF_P06_' + 'PS_DONE__') }\r\n"
+        ).as_bytes()).map_err(|_| ("command", "command_write"))?;
+        detail("command_sent", 1);
+        probe.wait_for(process, &mut subscriber, b"__ASF_P06_PS_DONE__")
+            .await.map_err(|error| ("completion", error))?;
+        detail("command_completed", 1);
+        detail("command_ms", command_time.elapsed().as_millis());
+        detail("credential_filtered", 1);
+        let proof = f.root.join("terminal-proof.txt");
+        if !proof.is_file() {
+            return Err(("proof", "missing_file"));
+        }
+        detail("proof", 1);
+        if !std::fs::read_to_string(proof).is_ok_and(|contents| contents.trim() == "__ASF_P06_NATIVE__") {
+            return Err(("content", "invalid_file"));
+        }
+        detail("content", 1);
+        Ok(())
+    }.await;
+    detail("cursor_queries", probe.queries.min(4096));
+    detail("cursor_responses", probe.responses);
+
+    let stop_time = Instant::now();
+    let stopped = f.ide.stop_terminal(&info.id).is_ok();
+    detail("stopped", u8::from(stopped));
+    let reaped = tokio::time::timeout(Duration::from_secs(10), async {
+        while process.exit_code().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     })
-    .await;
-    assert!(
-        matches!(result, Ok(true)),
-        "PowerShell did not execute in its authorized root: {collected}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(f.root.join("terminal-proof.txt"))
-            .unwrap()
-            .trim(),
-        "__ASF_P06_NATIVE__"
-    );
-    f.ide.stop_terminal(&info.id).unwrap();
+    .await
+    .is_ok();
+    detail("cleanup", u8::from(reaped));
+    detail("cleanup_ms", stop_time.elapsed().as_millis());
+    if let Err((phase, category)) = command_result {
+        detail("failure", category);
+        panic!("ASF_QA_CHECKPOINT:ide.ps.{phase}");
+    }
+    assert!(stopped, "ASF_QA_CHECKPOINT:ide.ps.stop");
+    assert!(reaped, "ASF_QA_CHECKPOINT:ide.ps.cleanup");
 }
 
 fn lsp_test(profile: &str, path: &str, position: Value) {
