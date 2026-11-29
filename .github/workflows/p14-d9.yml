@@ -1,0 +1,82 @@
+name: P14-D9.1 targeted diagnostics
+
+on:
+  push:
+    branches: [codex/v2-p14-d9-diagnostics]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p14-d9-diagnostics
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '1'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  windows:
+    if: github.repository_id == '1331414491' && github.event.created && github.run_attempt == 1
+    name: D9.1 Windows
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.5'
+      - name: Verify Windows diagnostic provenance
+        run: python -B scripts/diagnostics/p14_d9_1.py preflight
+      - name: Verify the native Windows target
+        run: python -B scripts/diagnostics/p14_d9_1.py host
+      - name: Run serial and concurrent Memory and related suites
+        run: python -B scripts/diagnostics/p14_d9_1.py windows-suites
+      - name: Verify synthetic contaminated-parent lifecycle and child failure propagation
+        run: python -B scripts/diagnostics/p14_d9_1.py windows-lifecycle
+
+  firefox:
+    if: github.repository_id == '1331414491' && github.event.created && github.run_attempt == 1
+    name: D9.1 Firefox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.5'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Verify Linux diagnostic provenance
+        run: python -B scripts/diagnostics/p14_d9_1.py preflight
+      - name: Verify the native Linux target
+        run: python -B scripts/diagnostics/p14_d9_1.py host
+      - name: Run qualification contracts including all 16 Linux staging cases
+        run: python -B scripts/diagnostics/p14_d9_1.py linux-contracts
+      - name: Run all four Node launcher cases
+        run: python -B scripts/diagnostics/p14_d9_1.py linux-launcher
+      - name: Prepare and build the locked frontend
+        run: python -B scripts/diagnostics/p14_d9_1.py frontend
+      - name: Build and verify the exact release receipt
+        run: python -B scripts/diagnostics/p14_d9_1.py build
+      - name: Stage and verify the release executable
+        run: python -B scripts/diagnostics/p14_d9_1.py stage
+      - name: Install and verify the locked Firefox revision
+        run: python -B scripts/diagnostics/p14_d9_1.py firefox-install
+      - name: Run all 11 original Firefox cases and confirm cleanup
+        run: python -B scripts/diagnostics/p14_d9_1.py firefox-full
+      - name: Run the focused keyboard case with both prerequisites and confirm cleanup
+        run: python -B scripts/diagnostics/p14_d9_1.py firefox-keyboard
