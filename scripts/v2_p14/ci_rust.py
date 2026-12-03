@@ -38,7 +38,7 @@ CORE_QUOTA_TEST = ("factory-core", "memory_context", "extractor_quota_is_classif
 CORE_POLICY_TEST = ("factory-core", "memory_context", "extractor_cannot_receive_file_evidence_outside_its_resolved_read_policy")
 CORE_SCREENING_TEST = ("factory-core", "memory_context", "explicit_synthetic_credentials_keep_core_extraction_closed")
 PTY_TEST = ("factory-runtime", "factory_runtime", "tests::slow_terminal_subscriber_does_not_stop_the_pty_or_healthy_stream")
-POWERSHELL_TEST = ("factory-ide", "services", "native_powershell_starts_with_filtered_os_environment")
+POWERSHELL_TEST = ("factory-ide", "factory_ide", "native_acceptance::native_powershell_starts_with_filtered_os_environment")
 ISOLATION_TEST = ("factory-api", "multi_project", "mcp_grants_delivery_and_deleted_projects_never_fall_back_to_another_project")
 POWERSHELL_SUCCESS = frozenset((
     "fixture", "executable", "profile", "root", "created", "child", "subscribed", "snapshot",

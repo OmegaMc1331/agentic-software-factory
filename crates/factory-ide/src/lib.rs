@@ -4,6 +4,8 @@ mod error;
 pub mod extensions;
 pub mod framing;
 pub mod lsp;
+#[cfg(all(test, windows))]
+mod native_acceptance;
 pub mod peer;
 pub mod position;
 mod store;
@@ -23,6 +25,12 @@ pub use store::Store as IdeStore;
 struct Owned<T> {
     value: Arc<T>,
     _permit: ResourcePermit,
+}
+
+enum TerminalLaunch {
+    Ordinary,
+    #[cfg(all(test, windows))]
+    HermeticPowerShell(Arc<native_acceptance::VerifiedFixture>),
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct TerminalInfo {
@@ -335,6 +343,23 @@ impl IdeManager {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalInfo> {
+        self.start_terminal_inner(
+            root,
+            profile,
+            confirmed,
+            (cols, rows),
+            TerminalLaunch::Ordinary,
+        )
+    }
+
+    fn start_terminal_inner(
+        &self,
+        root: &str,
+        profile: &str,
+        confirmed: bool,
+        (cols, rows): (u16, u16),
+        launch: TerminalLaunch,
+    ) -> Result<TerminalInfo> {
         if !confirmed {
             return Err(IdeError::Unapproved);
         }
@@ -346,12 +371,20 @@ impl IdeManager {
         if terminals.len() >= 4 {
             return Err(IdeError::Limit);
         }
+        let environment = config::environment();
+        let environment = match launch {
+            TerminalLaunch::Ordinary => environment,
+            #[cfg(all(test, windows))]
+            TerminalLaunch::HermeticPowerShell(fixture) => {
+                fixture.environment(environment, &profile, &root_path)?
+            }
+        };
         let process = DevelopmentTerminal::start(
             &self.terminal_budget,
             &profile.executable,
             &profile.arguments,
             &root_path,
-            &config::environment(),
+            &environment,
             cols,
             rows,
         )
