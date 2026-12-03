@@ -1,0 +1,35 @@
+name: P14-D18 Windows direct native PowerShell acceptance
+
+on:
+  push:
+    branches: [codex/v2-p14-d18-diagnostics]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p14-d18-diagnostics
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '1'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  windows:
+    if: github.repository_id == '1331414491' && github.event.created && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.5'
+      - run: python -I -B scripts/diagnostics/p14_d18.py
