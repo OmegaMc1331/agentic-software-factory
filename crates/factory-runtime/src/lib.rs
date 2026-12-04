@@ -132,12 +132,17 @@ struct TerminalSubscriberQueue {
     notify: Notify,
 }
 
+#[cfg(test)]
+mod pty_diagnostics;
+
 #[derive(Default)]
 struct TerminalSubscriberQueueState {
     chunks: VecDeque<Arc<[u8]>>,
     bytes: usize,
     closed: bool,
     overflowed: bool,
+    #[cfg(test)]
+    metrics: Option<pty_diagnostics::Metrics>,
 }
 
 pub struct TerminalSubscription {
@@ -191,6 +196,13 @@ impl TerminalSubscriberQueue {
                 .checked_add(chunk.len())
                 .is_none_or(|bytes| bytes > MAX_TERMINAL_SUBSCRIBER_BYTES);
             let over_chunks = state.chunks.len() >= MAX_TERMINAL_SUBSCRIBER_CHUNKS;
+            #[cfg(test)]
+            {
+                let (bytes, chunks) = (state.bytes, state.chunks.len());
+                if let Some(metrics) = state.metrics.as_mut() {
+                    metrics.arrival(chunk.len(), bytes, chunks);
+                }
+            }
             if chunk.len() > MAX_TERMINAL_SUBSCRIBER_BYTES || over_bytes || over_chunks {
                 state.overflowed = true;
                 state.closed = true;
@@ -208,7 +220,14 @@ impl TerminalSubscriberQueue {
     }
 
     fn close(&self) {
-        self.state.lock().expect("terminal queue poisoned").closed = true;
+        {
+            let mut state = self.state.lock().expect("terminal queue poisoned");
+            state.closed = true;
+            #[cfg(test)]
+            if let Some(metrics) = state.metrics.as_mut() {
+                metrics.close(2);
+            }
+        }
         self.notify.notify_one();
     }
 
@@ -218,6 +237,10 @@ impl TerminalSubscriberQueue {
             state.closed = true;
             state.chunks.clear();
             state.bytes = 0;
+            #[cfg(test)]
+            if let Some(metrics) = state.metrics.as_mut() {
+                metrics.close(3);
+            }
         }
         self.notify.notify_one();
     }
@@ -226,6 +249,10 @@ impl TerminalSubscriberQueue {
         let mut state = self.state.lock().expect("terminal queue poisoned");
         if let Some(chunk) = state.chunks.pop_front() {
             state.bytes -= chunk.len();
+            #[cfg(test)]
+            if let Some(metrics) = state.metrics.as_mut() {
+                metrics.dequeue(chunk.len());
+            }
             TerminalPoll::Chunk(chunk)
         } else if state.closed {
             TerminalPoll::Closed
@@ -240,6 +267,26 @@ impl TerminalSubscriberQueue {
             .expect("terminal queue poisoned")
             .overflowed
     }
+
+    #[cfg(test)]
+    fn arm_diagnostics(&self) {
+        let mut state = self.state.lock().expect("terminal queue poisoned");
+        state.metrics = Some(pty_diagnostics::Metrics::new(
+            state.bytes,
+            state.chunks.len(),
+        ));
+    }
+
+    #[cfg(test)]
+    fn diagnostic_observation(&self) -> serde_json::Value {
+        self.state
+            .lock()
+            .expect("terminal queue poisoned")
+            .metrics
+            .as_ref()
+            .expect("terminal diagnostics not armed")
+            .observation()
+    }
 }
 
 impl TerminalReceiver {
@@ -248,7 +295,31 @@ impl TerminalReceiver {
             match self.queue.poll() {
                 TerminalPoll::Chunk(chunk) => return Some(chunk),
                 TerminalPoll::Closed => return None,
-                TerminalPoll::Empty => self.queue.notify.notified().await,
+                TerminalPoll::Empty => {
+                    #[cfg(test)]
+                    let waiting = self
+                        .queue
+                        .state
+                        .lock()
+                        .expect("terminal queue poisoned")
+                        .metrics
+                        .as_mut()
+                        .map(pty_diagnostics::Metrics::waiting);
+                    self.queue.notify.notified().await;
+                    #[cfg(test)]
+                    if let Some(start) = waiting {
+                        if let Some(metrics) = self
+                            .queue
+                            .state
+                            .lock()
+                            .expect("terminal queue poisoned")
+                            .metrics
+                            .as_mut()
+                        {
+                            metrics.woken(start);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1333,6 +1404,79 @@ mod tests {
     }
 
     #[test]
+    fn terminal_diagnostics_distinguish_byte_and_chunk_overflow() {
+        let queue = TerminalSubscriberQueue::new();
+        queue.arm_diagnostics();
+        assert!(queue.enqueue(vec![0; MAX_TERMINAL_SUBSCRIBER_BYTES].into()));
+        assert!(!queue.enqueue(Arc::from([1_u8])));
+        let bytes = queue.diagnostic_observation();
+        assert_eq!(bytes["overflow"][0], 1);
+        assert_eq!(bytes["overflow"][1], MAX_TERMINAL_SUBSCRIBER_BYTES);
+        assert_eq!(bytes["overflow"][2], 1);
+
+        let queue = TerminalSubscriberQueue::new();
+        queue.arm_diagnostics();
+        for _ in 0..MAX_TERMINAL_SUBSCRIBER_CHUNKS {
+            assert!(queue.enqueue(Arc::from([1_u8])));
+        }
+        assert!(!queue.enqueue(Arc::from([1_u8])));
+        let chunks = queue.diagnostic_observation();
+        assert_eq!(chunks["overflow"][0], 2);
+        assert_eq!(chunks["overflow"][1], MAX_TERMINAL_SUBSCRIBER_CHUNKS);
+        assert_eq!(chunks["overflow"][2], MAX_TERMINAL_SUBSCRIBER_CHUNKS);
+    }
+
+    #[test]
+    fn terminal_fragmented_stream_keeps_order_across_concurrent_batches() {
+        const CHUNKS: usize = 512;
+        const BATCH: usize = 32;
+        fn fragment(index: usize) -> Vec<u8> {
+            let size = [17, 127, 509, 8192][index % 4];
+            (0..size)
+                .map(|offset| ((31 * index + offset) % 251) as u8)
+                .collect()
+        }
+        let output = new_terminal_output();
+        let mut healthy = subscribe(&output);
+        let slow = subscribe(&output);
+        let (ack, drained) = std::sync::mpsc::sync_channel(0);
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        std::thread::scope(|scope| {
+            let queue = &output;
+            scope.spawn(move || {
+                for index in 0..CHUNKS {
+                    publish(queue, &fragment(index));
+                    if (index + 1) % BATCH == 0 {
+                        drained.recv_timeout(Duration::from_secs(3)).unwrap();
+                    }
+                }
+                queue.lock().unwrap().close_subscribers();
+            });
+            executor.block_on(async {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    for index in 0..CHUNKS {
+                        let delivered = healthy.receiver.recv().await.unwrap();
+                        assert_eq!(&*delivered, &fragment(index));
+                        if (index + 1) % BATCH == 0 {
+                            ack.send(()).unwrap();
+                        }
+                    }
+                    assert!(healthy.receiver.recv().await.is_none());
+                })
+                .await
+                .unwrap();
+            });
+        });
+        assert!(!healthy.receiver.overflowed());
+        assert!(slow.receiver.overflowed());
+        assert!(output.lock().unwrap().history.len() <= MAX_TERMINAL_HISTORY_BYTES);
+        assert_eq!(subscriber_count(&output), 0);
+    }
+
+    #[test]
     fn terminal_subscribers_receive_identical_binary_output_in_order() {
         let output = new_terminal_output();
         let mut first = subscribe(&output);
@@ -1811,6 +1955,10 @@ mod tests {
                         answered = true;
                     }
                     if start {
+                        // The ready handshake gates the original full-speed burst.
+                        // Arm before acknowledging it, with no delay added to production.
+                        healthy.receiver.queue.arm_diagnostics();
+                        slow.receiver.queue.arm_diagnostics();
                         runtime
                             .write_terminal(session.id, b"g\r")
                             .map_err(|_| "pty.start")?;
@@ -1861,6 +2009,21 @@ mod tests {
         };
         if let Some(checkpoint) = failure {
             let _ = runtime.stop_interactive_session(session.id);
+            if started {
+                eprintln!(
+                    "ASF_D20_PTY:{}",
+                    serde_json::json!({
+                        "healthy": healthy.receiver.queue.diagnostic_observation(),
+                        "slow": slow.receiver.queue.diagnostic_observation(),
+                        "persisted_success": serde_json::Value::Null,
+                        "terminal_released": serde_json::Value::Null,
+                        "fixture_removed": serde_json::Value::Null,
+                        "burst_bytes": x_count,
+                        "resume": resumed,
+                        "alive": observed_alive,
+                    })
+                );
+            }
             panic!("ASF_QA_CHECKPOINT:{checkpoint}");
         }
         let disconnected = async_runtime.block_on(async {
@@ -1888,18 +2051,40 @@ mod tests {
         let db = FactoryDb::open(&dir.path().join(".factory").join("db.sqlite3")).unwrap();
         let mut saved = db.get_agent_session(session.id).unwrap().unwrap();
         for _ in 0..200 {
-            if saved.status != "running" {
+            if saved.status != "running" && runtime.terminal(session.id).is_err() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
             saved = db.get_agent_session(session.id).unwrap().unwrap();
         }
+        let terminal_released = runtime.terminal(session.id).is_err();
+        let healthy_queue = healthy.receiver.queue.diagnostic_observation();
+        let slow_queue = slow.receiver.queue.diagnostic_observation();
+        drop(healthy.receiver);
+        drop(slow.receiver);
+        drop(db);
+        drop(runtime);
+        let fixture_removed = dir.close().is_ok();
+        eprintln!(
+            "ASF_D20_PTY:{}",
+            serde_json::json!({
+                "healthy": healthy_queue,
+                "slow": slow_queue,
+                "persisted_success": saved.status == "success" && saved.stdout.as_deref().is_some_and(|s| s.contains("STREAM_ALIVE")),
+                "terminal_released": terminal_released,
+                "fixture_removed": fixture_removed,
+                "burst_bytes": x_count,
+                "resume": resumed,
+                "alive": observed_alive,
+            })
+        );
         assert_eq!(saved.status, "success", "ASF_QA_CHECKPOINT:pty.persisted");
         assert!(
             saved.stdout.unwrap_or_default().contains("STREAM_ALIVE"),
             "ASF_QA_CHECKPOINT:pty.persisted_output"
         );
-        drop(slow.receiver);
+        assert!(terminal_released, "ASF_QA_CHECKPOINT:pty.fixture.released");
+        assert!(fixture_removed, "ASF_QA_CHECKPOINT:pty.fixture.removed");
     }
 
     /// Yields predetermined byte slices so UTF-8 sequences are split across
