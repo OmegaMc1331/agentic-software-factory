@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import subprocess
 import tarfile
+import tomllib
 import urllib.parse
 import urllib.request
 import zipfile
@@ -18,7 +19,7 @@ AUDIT = {
 }
 
 
-def supplemental_notices(identity, directory, supplement_root, supplements):
+def supplemental_notices(identity, directory, supplement_root, supplements, locked_checksum=None):
     notices = []
     for entry in supplements:
         if entry["purl"] != identity:
@@ -26,9 +27,15 @@ def supplemental_notices(identity, directory, supplement_root, supplements):
         file = supplement_root / entry["file"]
         if file.parent.resolve() != supplement_root.resolve() or hashlib.sha256(file.read_bytes()).hexdigest() != entry["sha256"]:
             raise ValueError("Supplemental upstream license integrity failed")
-        vcs = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
-        if vcs["git"]["sha1"] != entry["revision"]:
-            raise ValueError("Supplemental license does not match published Cargo source identity")
+        # Older registry crates can omit Cargo's VCS stamp. Their reviewed
+        # upstream notices are bound to the exact published archive instead.
+        if "lockedChecksum" in entry:
+            if not locked_checksum or locked_checksum != entry["lockedChecksum"]:
+                raise ValueError("Supplemental license does not match the locked Cargo archive")
+        else:
+            vcs = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
+            if vcs["git"]["sha1"] != entry["revision"]:
+                raise ValueError("Supplemental license does not match published Cargo source identity")
         notices.append(f"\n=== {identity} / {entry['url']} ===\n" + file.read_text(encoding="utf-8"))
     return notices
 
@@ -39,6 +46,12 @@ def inventory(output):
     components, notices, missing = [], [], []
     supplement_root = ROOT / "scripts/v2_p14/licenses"
     supplements = json.loads((supplement_root / "manifest.json").read_text(encoding="utf-8"))["licenses"]
+    with (ROOT / "Cargo.lock").open("rb") as lockfile:
+        registry_checksums = {
+            (row["name"], row["version"], row["source"]): row["checksum"]
+            for row in tomllib.load(lockfile)["package"]
+            if row.get("source") == "registry+https://github.com/rust-lang/crates.io-index" and "checksum" in row
+        }
     for package in metadata["packages"]:
         if package["source"] is None:
             continue
@@ -53,7 +66,8 @@ def inventory(output):
             candidate = directory / package["license_file"]
             if candidate.is_file() and candidate.resolve().is_relative_to(directory.resolve()):
                 candidates.append(candidate)
-        supplied = supplemental_notices(identity, directory, supplement_root, supplements)
+        locked_checksum = registry_checksums.get((package["name"], package["version"], package["source"]))
+        supplied = supplemental_notices(identity, directory, supplement_root, supplements, locked_checksum)
         notices.extend(supplied)
         if not candidates and not supplied:
             missing.append(identity)

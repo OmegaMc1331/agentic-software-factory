@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "source": "Published Cargo package VCS identity plus official upstream content at that exact commit",
+  "source": "Published Cargo VCS identity or exact locked archive matched to upstream source; upstream notices at the recorded commits",
   "licenses": [
     {
       "purl": "pkg:cargo/jsonschema-regex@0.50.1",
@@ -55,6 +55,87 @@
       "url": "https://github.com/modelcontextprotocol/rust-sdk/blob/5596a8a0bba2a1ec5519cc855cdadf23e4dcecdc/LICENSE",
       "file": "rmcp-3.9.0-LICENSE.txt",
       "sha256": "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a",
+      "result": "PASS"
+    },
+    {
+      "purl": "pkg:cargo/r-efi@5.3.0",
+      "license": "MIT",
+      "repository": "r-efi/r-efi",
+      "revision": "97b55bed1c2c91dcbf787674849f05337ff80b33",
+      "path": "AUTHORS",
+      "url": "https://github.com/r-efi/r-efi/blob/97b55bed1c2c91dcbf787674849f05337ff80b33/AUTHORS",
+      "file": "r-efi-5.3.0-AUTHORS.txt",
+      "sha256": "ff92bed461f50338dd703a9ba9aee496a425957873df1d91192776e4bdf5dda7",
+      "result": "PASS"
+    },
+    {
+      "purl": "pkg:cargo/r-efi@6.0.0",
+      "license": "MIT",
+      "repository": "r-efi/r-efi",
+      "revision": "7e1b0322d31d625f81a5656096330934f9cd835d",
+      "path": "AUTHORS",
+      "url": "https://github.com/r-efi/r-efi/blob/7e1b0322d31d625f81a5656096330934f9cd835d/AUTHORS",
+      "file": "r-efi-6.0.0-AUTHORS.txt",
+      "sha256": "d027e91dbc9cdbb2f1190068e498bd6b61cff022b6a032b191021ba658d96111",
+      "result": "PASS"
+    },
+    {
+      "purl": "pkg:cargo/rsqlite-vfs@0.2.0",
+      "license": "MIT",
+      "repository": "Spxg/sqlite-wasm-rs",
+      "revision": "3d8318430bacd7d6a1aafdf5b5e54fb0fee8d451",
+      "path": "LICENSE",
+      "url": "https://github.com/Spxg/sqlite-wasm-rs/blob/3d8318430bacd7d6a1aafdf5b5e54fb0fee8d451/LICENSE",
+      "file": "rsqlite-vfs-0.2.0-LICENSE.txt",
+      "sha256": "e1c1975c3474cce31722836f101a40ffaf1cc784e4d2f38ce3e77b9712934e78",
+      "result": "PASS"
+    },
+    {
+      "purl": "pkg:cargo/winapi-i686-pc-windows-gnu@0.4.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "retep998/winapi-rs",
+      "revision": "30ed8e3b86f4a8a55e68865843c19800f57bcd7f",
+      "path": "LICENSE-MIT",
+      "url": "https://github.com/retep998/winapi-rs/blob/30ed8e3b86f4a8a55e68865843c19800f57bcd7f/LICENSE-MIT",
+      "file": "winapi-0.4.0-LICENSE-MIT.txt",
+      "sha256": "5b19674a1db628a475850a131956ed49521b744e3dda8f5a94141f9aba681219",
+      "lockedChecksum": "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6",
+      "result": "PASS"
+    },
+    {
+      "purl": "pkg:cargo/winapi-i686-pc-windows-gnu@0.4.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "retep998/winapi-rs",
+      "revision": "30ed8e3b86f4a8a55e68865843c19800f57bcd7f",
+      "path": "LICENSE-APACHE",
+      "url": "https://github.com/retep998/winapi-rs/blob/30ed8e3b86f4a8a55e68865843c19800f57bcd7f/LICENSE-APACHE",
+      "file": "winapi-0.4.0-LICENSE-APACHE.txt",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+      "lockedChecksum": "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6",
+      "result": "PASS"
+    },
+    {
+      "purl": "pkg:cargo/winapi-x86_64-pc-windows-gnu@0.4.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "retep998/winapi-rs",
+      "revision": "30ed8e3b86f4a8a55e68865843c19800f57bcd7f",
+      "path": "LICENSE-MIT",
+      "url": "https://github.com/retep998/winapi-rs/blob/30ed8e3b86f4a8a55e68865843c19800f57bcd7f/LICENSE-MIT",
+      "file": "winapi-0.4.0-LICENSE-MIT.txt",
+      "sha256": "5b19674a1db628a475850a131956ed49521b744e3dda8f5a94141f9aba681219",
+      "lockedChecksum": "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f",
+      "result": "PASS"
+    },
+    {
+      "purl": "pkg:cargo/winapi-x86_64-pc-windows-gnu@0.4.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "retep998/winapi-rs",
+      "revision": "30ed8e3b86f4a8a55e68865843c19800f57bcd7f",
+      "path": "LICENSE-APACHE",
+      "url": "https://github.com/retep998/winapi-rs/blob/30ed8e3b86f4a8a55e68865843c19800f57bcd7f/LICENSE-APACHE",
+      "file": "winapi-0.4.0-LICENSE-APACHE.txt",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+      "lockedChecksum": "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f",
       "result": "PASS"
     }
   ]

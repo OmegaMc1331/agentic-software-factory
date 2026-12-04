@@ -66,6 +66,30 @@ class QualificationBoundaries(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     dependencies.supplemental_notices(entry["purl"], package_root, notices_root, [{**entry, **mutation}])
 
+    def test_upstream_notice_for_unstamped_crate_requires_matching_registry_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            package_root = root / "crate"
+            notices_root = root / "licenses"
+            package_root.mkdir()
+            notices_root.mkdir()
+            notice = b"reviewed license fixture"
+            (notices_root / "LICENSE").write_bytes(notice)
+            entry = {
+                "purl": "pkg:cargo/fixture@1.2.3",
+                "file": "LICENSE",
+                "sha256": hashlib.sha256(notice).hexdigest(),
+                "revision": "a" * 40,
+                "lockedChecksum": "b" * 64,
+                "url": "https://example.invalid/source/LICENSE",
+            }
+            self.assertEqual(len(dependencies.supplemental_notices(
+                entry["purl"], package_root, notices_root, [entry], "b" * 64
+            )), 1)
+            for lock in (None, "c" * 64):
+                with self.assertRaises(ValueError):
+                    dependencies.supplemental_notices(entry["purl"], package_root, notices_root, [entry], lock)
+
     def test_incomplete_native_inventory_never_produces_a_distribution(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
