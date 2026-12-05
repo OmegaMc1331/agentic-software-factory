@@ -104,7 +104,7 @@
 .ide-debug-output {
   background: var(--color-canvas);
   border-block: 1px solid var(--color-border);
-  font: 12px/1.6 var(--font-code);
+  font: 12px / 1.6 var(--font-code);
   padding: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

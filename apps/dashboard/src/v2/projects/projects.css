@@ -8,7 +8,7 @@ body,
   color: var(--color-text);
   background: var(--color-canvas);
   min-height: 100vh;
-  font: var(--font-base)/1.5 var(--font-ui);
+  font: var(--font-base) / 1.5 var(--font-ui);
 }
 .projects-app *,
 .projects-form * {

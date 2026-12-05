@@ -132,7 +132,7 @@
   height: 100%;
 }
 .files-merge .cm-scroller {
-  font: 12px/1.6 var(--font-code);
+  font: 12px / 1.6 var(--font-code);
   overflow: auto;
 }
 .files-merge .cm-merge-a .cm-changedLine,
@@ -327,7 +327,7 @@
   overflow-wrap: anywhere;
 }
 .files-search-hit code {
-  font: 11px/1.5 var(--font-code);
+  font: 11px / 1.5 var(--font-code);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--color-text-muted);
@@ -352,7 +352,7 @@
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font: 12px/1.6 var(--font-code);
+  font: 12px / 1.6 var(--font-code);
   padding: 12px;
   background: var(--code-bg);
   border: 1px solid var(--color-border);

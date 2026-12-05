@@ -8,7 +8,13 @@ import type {
 import type { NotificationData } from "../../design-system/components/Application";
 
 export type Scenario =
-  "empty" | "conversation" | "running" | "attention" | "code" | "review" | "long";
+  | "empty"
+  | "conversation"
+  | "running"
+  | "attention"
+  | "code"
+  | "review"
+  | "long";
 export const scenarios: { id: Scenario; title: string; label: string }[] = [
   { id: "empty", title: "UX-01 · Empty workspace", label: "Empty" },
   { id: "conversation", title: "UX-02 · Active conversation", label: "Conversation" },
@@ -91,16 +97,19 @@ export function filesFor(scenario: Scenario): FixtureFile[] {
   if (scenario !== "long") return fixtureFiles;
   return [
     ...fixtureFiles,
-    ...Array.from({ length: 2000 }, (_, index): FixtureFile => ({
-      path: `src/generated/group-${String(Math.floor(index / 100)).padStart(2, "0")}/checkpoint_ownership_and_reconciliation_policy_${String(index).padStart(4, "0")}.rs`,
-      language: "Rust",
-      text: `pub const CHECKPOINT_${index}: usize = ${index};\n`,
-      before: "",
-      added: 1,
-      removed: 0,
-      origin: "agent",
-      review: "pending",
-    })),
+    ...Array.from(
+      { length: 2000 },
+      (_, index): FixtureFile => ({
+        path: `src/generated/group-${String(Math.floor(index / 100)).padStart(2, "0")}/checkpoint_ownership_and_reconciliation_policy_${String(index).padStart(4, "0")}.rs`,
+        language: "Rust",
+        text: `pub const CHECKPOINT_${index}: usize = ${index};\n`,
+        before: "",
+        added: 1,
+        removed: 0,
+        origin: "agent",
+        review: "pending",
+      })
+    ),
   ];
 }
 
@@ -146,21 +155,24 @@ export function messagesFor(scenario: Scenario): ChatMessage[] {
   if (scenario === "empty") return [];
   if (scenario === "running" || scenario === "attention") return baseMessages.slice(0, 3);
   if (scenario !== "long") return baseMessages;
-  return Array.from({ length: 120 }, (_, index): ChatMessage => ({
-    id: `long-${index}`,
-    role: index % 2 ? "orchestrator" : "user",
-    author: index % 2 ? "Orchestrator" : "You",
-    time: "09:46",
-    body:
-      index === 119
-        ? "Checkpoint policy and recovery evidence\n\n" +
-          "Preserve session identity, revalidate permissions, and reconcile uncertain external operations before retrying. ".repeat(
-            110
-          )
-        : `Review item ${index + 1}: preserve checkpoint ownership and the verified state of the session.`,
-    provenance: "fixture",
-    files: index === 119 ? [filesFor("long")[130]] : undefined,
-  }));
+  return Array.from(
+    { length: 120 },
+    (_, index): ChatMessage => ({
+      id: `long-${index}`,
+      role: index % 2 ? "orchestrator" : "user",
+      author: index % 2 ? "Orchestrator" : "You",
+      time: "09:46",
+      body:
+        index === 119
+          ? "Checkpoint policy and recovery evidence\n\n" +
+            "Preserve session identity, revalidate permissions, and reconcile uncertain external operations before retrying. ".repeat(
+              110
+            )
+          : `Review item ${index + 1}: preserve checkpoint ownership and the verified state of the session.`,
+      provenance: "fixture",
+      files: index === 119 ? [filesFor("long")[130]] : undefined,
+    })
+  );
 }
 
 export function missionFor(scenario: Scenario): MissionData {

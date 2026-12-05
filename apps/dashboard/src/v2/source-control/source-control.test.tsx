@@ -195,10 +195,12 @@ describe("Source Control boundaries", () => {
     expect(await screen.findByText("main")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Stage source.py" })).toBeEnabled();
     expect(screen.getByLabelText("Repository / worktree")).toHaveValue(root.root.id);
-    expect(mocks.request.mock.calls.map(([path]) => path)).toEqual([
-      `/projects/${A}/source-control/repository`,
-      `/projects/${A}/source-control/roots`,
-    ]);
+    await waitFor(() =>
+      expect(mocks.request.mock.calls.map(([path]) => path)).toEqual([
+        `/projects/${A}/source-control/repository`,
+        `/projects/${A}/source-control/roots`,
+      ])
+    );
   });
   it("retains the scoped observed snapshot when a refresh is temporarily busy", async () => {
     mocks.request

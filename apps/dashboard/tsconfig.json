@@ -15,7 +15,8 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
-    "types": ["vitest/globals"]
+    "types": ["node"],
+    "paths": { "vitest": ["./tooling/test-api.d.ts"] }
   },
-  "include": ["src"]
+  "include": ["src", "tooling/test-api.d.ts", "tooling/test-globals.d.ts"]
 }

@@ -237,7 +237,7 @@ body,
 .ws-scroll pre,
 .ws-search-hit pre {
   white-space: pre-wrap;
-  font: var(--font-xs)/1.65 var(--font-code);
+  font: var(--font-xs) / 1.65 var(--font-code);
   overflow-wrap: anywhere;
 }
 .ws-home {
@@ -251,7 +251,7 @@ body,
   overflow-wrap: anywhere;
 }
 .ws-eyebrow {
-  font: var(--font-xs)/1.5 var(--font-code);
+  font: var(--font-xs) / 1.5 var(--font-code);
   letter-spacing: 0.04em;
   color: var(--color-text-muted);
 }
@@ -321,7 +321,7 @@ body,
   font-size: var(--font-xs);
 }
 .ws-path {
-  font: var(--font-xs)/1.7 var(--font-code);
+  font: var(--font-xs) / 1.7 var(--font-code);
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -401,7 +401,7 @@ body,
   overflow: auto;
   margin: 0;
   padding: 12px;
-  font: var(--font-xs)/1.7 var(--font-code);
+  font: var(--font-xs) / 1.7 var(--font-code);
   white-space: pre;
 }
 .ws-terminal,

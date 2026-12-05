@@ -124,7 +124,7 @@
     max-width: 210px;
   }
 }
-@container (max-width:600px) {
+@container (max-width: 600px) {
   .product-settings-body {
     flex-direction: column;
   }

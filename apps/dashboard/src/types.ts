@@ -10,10 +10,20 @@ export type TaskState =
   | "superseded";
 
 export type TaskOperation =
-  "planning" | "advisory" | "implement" | "verify" | "review" | "post_process";
+  | "planning"
+  | "advisory"
+  | "implement"
+  | "verify"
+  | "review"
+  | "post_process";
 
 export type ArtifactKind =
-  "research" | "architecture" | "analysis" | "review" | "verification" | "documentation_context";
+  | "research"
+  | "architecture"
+  | "analysis"
+  | "review"
+  | "verification"
+  | "documentation_context";
 
 export interface RoleArtifact {
   id: number;
@@ -231,7 +241,12 @@ export function isTaskIntegratedIds(
 }
 
 export type AgentKind =
-  "codex" | "claude_code" | "open_code" | "gemini_cli" | "qwen_code" | "custom";
+  | "codex"
+  | "claude_code"
+  | "open_code"
+  | "gemini_cli"
+  | "qwen_code"
+  | "custom";
 
 export type PromptTransport = "stdin" | "argument" | "disabled";
 
@@ -421,7 +436,11 @@ export interface RoutingUsage {
 
 /** Policy preset names a role can select (what Factory permits, not instructions). */
 export type RolePolicyPreset =
-  "read_only" | "implementation" | "documentation" | "review" | "custom";
+  | "read_only"
+  | "implementation"
+  | "documentation"
+  | "review"
+  | "custom";
 
 export interface RoleAssignmentInfo {
   agent: string;
@@ -510,7 +529,14 @@ export interface AgentStatusInfo {
 }
 
 export type GraphNodeKind =
-  "agent" | "role" | "run" | "task" | "group" | "note" | "github_issue" | "github_pr";
+  | "agent"
+  | "role"
+  | "run"
+  | "task"
+  | "group"
+  | "note"
+  | "github_issue"
+  | "github_pr";
 export type GraphEdgeKind =
   | "binds"
   | "plans"
@@ -599,7 +625,13 @@ export interface RunMeta {
 // --- GitHub -----------------------------------------------------------------
 
 export type DeliveryState =
-  "not_ready" | "ready" | "pushing" | "creating_pr" | "published" | "failed" | "interrupted";
+  | "not_ready"
+  | "ready"
+  | "pushing"
+  | "creating_pr"
+  | "published"
+  | "failed"
+  | "interrupted";
 
 export interface GitHubIssueLink {
   provider: string;

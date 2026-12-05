@@ -14,6 +14,12 @@ import { FactoryApiError } from "../../api";
 import { DebugManager, type DebugState } from "./debug";
 import { sanitizeDocumentation } from "./documentation";
 import type { InstalledExtension } from "./types";
+
+vi.mock("./api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./api")>();
+  return { ...actual, ideRequest: vi.fn(actual.ideRequest) };
+});
+
 const a = {
   project_id: "p_" + "1".repeat(32),
   root_id: "r_" + "1".repeat(32),
@@ -41,7 +47,7 @@ describe("language documentation trust", () => {
 describe("IDE document version ownership", () => {
   it("forgets a missing server after restart without concealing transient stop failures", async () => {
     const api = vi
-      .spyOn(ideApi, "ideRequest")
+      .mocked(ideApi.ideRequest)
       .mockRejectedValueOnce(new FactoryApiError("temporary failure", "http", { status: 503 }))
       .mockRejectedValue(new FactoryApiError("gone", "http", { status: 404 }));
     const model = { documents: { subscribe: () => () => {} } } as unknown as WorkspaceModel;
@@ -67,7 +73,7 @@ describe("IDE document version ownership", () => {
   it("clears official client mappings in every pane after synchronizing a shared buffer", async () => {
     const uri = "file:///workspace/main.ts";
     const api = vi
-      .spyOn(ideApi, "ideRequest")
+      .mocked(ideApi.ideRequest)
       .mockImplementation(async (_project, route) =>
         route.includes("events") ? { cursor: 0, events: [], gap: false, alive: true } : { uri }
       );

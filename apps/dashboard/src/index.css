@@ -1830,7 +1830,7 @@ code {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font: 11px/1.55 var(--mono);
+  font: 11px / 1.55 var(--mono);
 }
 
 .agent-terminal-stderr {

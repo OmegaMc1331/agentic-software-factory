@@ -12,7 +12,8 @@ export default function TerminalView({
   session,
   development,
 }: { projectId: string } & (
-  { session: AgentSession; development?: never } | { session?: never; development: TerminalInfo }
+  | { session: AgentSession; development?: never }
+  | { session?: never; development: TerminalInfo }
 )) {
   const host = useRef<HTMLDivElement>(null),
     appearance = useRef<(theme: Record<string, string>) => void>();

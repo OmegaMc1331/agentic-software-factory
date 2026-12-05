@@ -1,6 +1,6 @@
 # Development
 
-Use Rust stable and Node.js 20 or later. Normal users install a release and operate
+Use the repository-pinned Rust, Node.js and npm versions. Normal users install a release and operate
 workflows from Agent Graph; contributor tests don't use a public workflow CLI command.
 
 ## Quality gates
@@ -36,18 +36,18 @@ tests in their owning crates. Never replace these fixtures with a live provider 
 
 ## Local dashboard development
 
-Build the dashboard once, then run the API and Vite in separate terminals. Vite
-serves `http://localhost:5173`, so allow that exact origin explicitly:
+Build the dashboard once, then run the API and dashboard development server in separate
+terminals. The server binds to `http://127.0.0.1:5173`, so allow that exact origin:
 
 ```bash
 cd apps/dashboard
 npm ci
 npm run build
 cd ../..
-cargo run -p factory-cli -- dev serve --dev-origin http://localhost:5173
+cargo run -p factory-cli -- dev serve --dev-origin http://127.0.0.1:5173
 ```
 
-Alternatively set `FACTORY_DEV_ORIGIN=http://localhost:5173`. The same flag exists on
+Alternatively set `FACTORY_DEV_ORIGIN=http://127.0.0.1:5173`. The same flag exists on
 `factory start` for development builds.
 
 ```bash
@@ -55,8 +55,8 @@ cd apps/dashboard
 npm run dev
 ```
 
-Vite proxies `/api` to the Factory process on port 4321 with `changeOrigin` and
-WebSocket forwarding. The backend validates the exact development `Origin`; it never
+The development server forwards `/api` HTTP and WebSocket traffic to the Factory process
+on port 4321. The backend validates the exact development `Origin`; it never
 trusts a wildcard or an arbitrary localhost port. The dashboard bootstraps its
 same-origin session automatically through `/api/auth/session`, retries once after a
 `401`, and sends `X-Factory-CSRF` on mutations.
@@ -363,11 +363,11 @@ It performs local clones only, starts/stops its own server and never publishes.
 
 ## P04 production workspace
 
-V1 remains `/`; actual project management is `/projects.html`; the opt-in production workspace is `/workspace.html`. P02's `v2.html` is still an isolated fixture preview. To develop the production shell, start Rust from an initialized authorized repository with `factory start --no-browser --dev-origin http://127.0.0.1:5183` (API port 4321), then run `npm run dev:workspace` in `apps/dashboard`. Vite proxies the same API and terminal protocols. Browser authentication and CSRF remain active.
+Open `/` for V1, `/projects.html` for project management, and `/workspace.html` for the opt-in production workspace. P02's `v2.html` is an isolated fixture preview. To develop the production shell, start Rust from an initialized authorized repository with `factory start --no-browser --dev-origin http://127.0.0.1:5183` (API port 4321). Run `npm run dev:workspace` in `apps/dashboard` and open `http://127.0.0.1:5183/workspace.html` in your browser. The development server forwards API and terminal traffic through the same authentication and CSRF checks.
 
 `npm run build` builds all three production entries. `cargo build -p factory-cli --features embedded-dashboard -j 1` after that build packages their assets, fonts and licenses into the native executable; end users need no Node/Rust toolchain. Test the copied embedded binary outside development asset lookup, as described in the P04 delivery.
 
-Run `node scripts/v2_p04/validate.mjs frontend` and `node scripts/v2_p04/validate.mjs rust` for logged gates. `ASF_TEST_WORKERS=1` optionally bounds the complete Vitest suite on memory-constrained hosts; it does not filter tests. For actual-browser integration, set `ASF_P04_BINARY` to the copied native executable and run `node scripts/v2_p04/browser.mjs`. Playwright Edge is the default (`ASF_BROWSER_CHANNEL` override). The test uses Git, Python SQLite and rustc to build a controlled fixture agent. These are developer test prerequisites, not runtime installation requirements. All repositories/registries/profiles are owned fixtures; no provider agent, cloud service or GitHub publication is used.
+Run `node scripts/v2_p04/validate.mjs frontend` and `node scripts/v2_p04/validate.mjs rust` for logged gates. Set `ASF_TEST_WORKERS=1` or run `npm test -- --maxWorkers=1` to run the complete dashboard suite with one worker. For browser integration, set `ASF_P04_BINARY` to the copied native executable and run `node scripts/v2_p04/browser.mjs`. Playwright uses Edge by default. Override the channel with `ASF_BROWSER_CHANNEL`. The test uses Git, Python SQLite and rustc to build a controlled fixture agent, with its own local repositories, registries and browser profiles.
 
 ## P05 production editor validation
 

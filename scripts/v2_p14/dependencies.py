@@ -80,9 +80,12 @@ def inventory(output):
     for name, package in lock["packages"].items():
         if not name or "node_modules/" not in name:
             continue
-        module_name = name.rsplit("node_modules/", 1)[1]
+        install_name = name.rsplit("node_modules/", 1)[1]
+        module_name = package.get("name", install_name)
         identity = f"pkg:npm/{urllib.parse.quote(module_name, safe='/')}@{package['version']}"
         component = {"type": "library", "bom-ref": identity + ":" + name, "name": module_name, "version": package["version"], "purl": identity, "scope": "optional" if package.get("dev") else "required"}
+        if module_name != install_name:
+            component["properties"] = [{"name": "asf:npm-install-path", "value": name}]
         if package.get("license"):
             component["licenses"] = [{"license": {"name": package["license"]}}]
         directory = ROOT / "apps/dashboard" / name

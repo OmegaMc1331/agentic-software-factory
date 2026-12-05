@@ -3,7 +3,14 @@ import type { DockviewApi } from "dockview";
 export type Preset = "Focus" | "Code" | "Agents" | "Review";
 export const primaryPath = "src/runtime/checkpoints.rs";
 export type ViewName =
-  "conversation" | "explorer" | "mission" | "agents" | "output" | "review" | "diff" | "editor";
+  | "conversation"
+  | "explorer"
+  | "mission"
+  | "agents"
+  | "output"
+  | "review"
+  | "diff"
+  | "editor";
 export const viewTitles: Record<ViewName, string> = {
   conversation: "Orchestrator",
   explorer: "Explorer",

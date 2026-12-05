@@ -11,7 +11,13 @@ import { Tooltip } from "../primitives/Overlays";
 import { Icon, type IconName } from "../icons/Icon";
 
 export type Status =
-  "idle" | "running" | "completed" | "failed" | "suspended" | "attention" | "cancelled";
+  | "idle"
+  | "running"
+  | "completed"
+  | "failed"
+  | "suspended"
+  | "attention"
+  | "cancelled";
 const statusIcons: Record<Status, IconName> = {
   idle: "clock",
   running: "play",
