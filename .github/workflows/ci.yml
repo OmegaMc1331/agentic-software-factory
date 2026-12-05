@@ -112,7 +112,7 @@ jobs:
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             archive: factory-windows-x86_64.zip
-            minutes: 179
+            minutes: 185
           - os: macos-15
             target: aarch64-apple-darwin
             archive: factory-macos-aarch64.tar.gz
@@ -194,9 +194,14 @@ jobs:
         with:
           python-version: '3.14.5'
       - run: python -B scripts/v2_p14/ci.py install-npm
-      - run: python -B scripts/v2_p14/ci.py npm-ci
-      - run: python -B scripts/v2_p14/ci.py npm-audit
-      - run: python -B scripts/v2_p14/ci.py dependencies
+      - id: locked_install
+        run: python -B scripts/v2_p14/ci.py npm-ci
+      - if: ${{ !cancelled() && steps.locked_install.outcome == 'success' }}
+        run: python -B scripts/v2_p14/ci.py npm-audit
+      - if: ${{ !cancelled() && steps.locked_install.outcome == 'success' }}
+        run: python -B scripts/v2_p14/ci.py npm-audit-production
+      - if: ${{ !cancelled() && steps.locked_install.outcome == 'success' }}
+        run: python -B scripts/v2_p14/ci.py dependencies
 
   browsers:
     needs: linux_native

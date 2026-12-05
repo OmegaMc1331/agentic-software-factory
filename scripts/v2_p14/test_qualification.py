@@ -27,7 +27,7 @@ class QualificationBoundaries(unittest.TestCase):
             matrix, re.MULTILINE,
         )
         self.assertEqual(entries, [
-            ("windows-2025", "x86_64-pc-windows-msvc", "179"),
+            ("windows-2025", "x86_64-pc-windows-msvc", "185"),
             ("macos-15", "aarch64-apple-darwin", "180"),
             ("macos-15-intel", "x86_64-apple-darwin", "240"),
         ])

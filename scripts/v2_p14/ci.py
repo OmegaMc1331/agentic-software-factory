@@ -30,6 +30,7 @@ from run import tracked_fingerprint
 ROOT = Path(__file__).resolve().parents[2]
 DASHBOARD = ROOT / "apps/dashboard"
 BROWSERS = ("chromium", "firefox", "webkit")
+NPM_AUDIT_SCOPES = {"npm-audit": "full", "npm-audit-production": "production"}
 LINUX = "x86_64-unknown-linux-gnu"
 INTEL_MAC = "x86_64-apple-darwin"
 FIREFOX_DIAGNOSTICS = {"d8-firefox": "full", "d9-firefox": "full", "d9-firefox-keyboard": "keyboard"}
@@ -44,11 +45,11 @@ MODES = {
 }
 ID = re.compile(r"[a-z][a-z0-9-]{0,39}")
 STEPS = set(MODES) | {
-    "install-npm", "npm-ci", "frontend-build", "npm-audit", "dependencies", "host", "native-package",
+    "install-npm", "npm-ci", "frontend-build", "dependencies", "host", "native-package",
     "native-smoke", "native-checksum", "assemble", "verify-inventory", "finalize-inventory", "inventory-checksum",
     "playwright-install", "browser", "stage-native", "approve-native", "stage-inventory", "approve-inventory",
     "browser-unpack", "d8-preflight", "d8-firefox-install", "d9-preflight", "d9-firefox-install",
-} | set(FIREFOX_DIAGNOSTICS)
+} | set(FIREFOX_DIAGNOSTICS) | set(NPM_AUDIT_SCOPES)
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,8 @@ def recipes(private, target, source):
         "npm-ci": Run(["npm", "ci"], "DEPENDENCY_FAILURE", cwd=DASHBOARD),
         "frontend-build": Run(["npm", "run", "build"], "BUILD_FAILURE", cwd=DASHBOARD),
         "npm-audit": Run(["npm", "audit", "--audit-level=high", "--json"], "DEPENDENCY_FAILURE", cwd=DASHBOARD),
+        "npm-audit-production": Run(["npm", "audit", "--omit=dev", "--audit-level=high", "--json"],
+                                    "DEPENDENCY_FAILURE", cwd=DASHBOARD),
         "dependencies": Run(python("dependencies", "--output", private / "dependencies"), "DEPENDENCY_FAILURE", 1400),
         "host": Run(python("package", "host", "--target", target), "BUILD_FAILURE"),
         "native-package": Run(python("package", "build", "--target", target, "--build-record", private / "build-results.json",
@@ -122,9 +125,13 @@ def project(step, raw, private, source, status, default, targets=None):
         return details, "PRIVACY_SCREEN_FAILURE" if details.get("assertionCode") == "STAGED_BINARY_REJECTED" else None
     if step == "native-smoke":
         return smoke_details(private / "packaged-smoke.json", source, status), None
-    if step == "npm-audit":
-        scores = parse(raw)["metadata"]["vulnerabilities"]
-        return {"findings": {level: count(scores[level]) for level in ("info", "low", "moderate", "high", "critical")}}, None
+    if step in NPM_AUDIT_SCOPES:
+        report = parse(raw)
+        scores = report["metadata"]["vulnerabilities"]
+        findings = {level: count(scores[level]) for level in ("info", "low", "moderate", "high", "critical")}
+        if "error" in report or count(scores["total"]) != sum(findings.values()):
+            raise PrivacyError("Incomplete npm audit report")
+        return {"findings": findings}, None
     if step == "dependencies":
         audit = parse(bounded_read(private / "dependencies/cargo-audit.json", JSON_LIMIT))
         return {"vulnerabilities": count(audit["vulnerabilities"]["count"])}, None
@@ -219,6 +226,8 @@ def publish_result(step, source, result):
     cpu = platform.machine().lower()
     output = {"step": step, "source": source, "platform": system,
               "architecture": cpu if cpu in {"amd64", "x86_64", "arm64", "aarch64"} else "unknown", **result}
+    if step in NPM_AUDIT_SCOPES:
+        output["auditScope"] = NPM_AUDIT_SCOPES[step]
     print(json.dumps(output, separators=(",", ":"), ensure_ascii=True, allow_nan=False), flush=True)
 
 

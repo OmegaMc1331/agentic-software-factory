@@ -40,9 +40,9 @@ class PrivacyContracts(unittest.TestCase):
         self.seal = self.raw / "seal.json"
         self.gh_output = self.root / "step-output"
 
-    def execute(self, code, step="synthetic", category="UNCLASSIFIED_FAILURE", timeout=15, limit=65536, **env):
+    def execute(self, code, step="synthetic", category="UNCLASSIFIED_FAILURE", timeout=15, limit=65536, private=None, **env):
         recipe = ci.Run([sys.executable, "-B", "-c", code], category, timeout)
-        result = ci.execute(step, recipe, self.raw, SOURCE.commit, {**os.environ, **env}, limit=limit)
+        result = ci.execute(step, recipe, private or self.raw, SOURCE.commit, {**os.environ, **env}, limit=limit)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             ci.publish_result(step, SOURCE.commit, result)
@@ -315,6 +315,57 @@ class PrivacyContracts(unittest.TestCase):
         receipt.write_bytes(b'{"result":"PASS","result":"PASS"}')
         self.no_approval()
 
+    def test_npm_audit_modes_use_the_exact_dashboard_recipes(self):
+        recipes = ci.recipes(self.raw, None, SOURCE.commit)
+        for step, options in (("npm-audit", []), ("npm-audit-production", ["--omit=dev"])):
+            with self.subTest(step=step):
+                self.assertIn(step, ci.STEPS)
+                recipe = recipes[step]
+                self.assertEqual(recipe.argv, ["npm", "audit", *options, "--audit-level=high", "--json"])
+                self.assertEqual(recipe.cwd, package.ROOT / "apps/dashboard")
+                self.assertEqual(recipe.category, "DEPENDENCY_FAILURE")
+
+    def test_npm_audits_publish_only_scoped_severity_receipts(self):
+        clean = dict.fromkeys(("info", "low", "moderate", "high", "critical"), 0)
+        reports = ((clean, 0), (clean | {"info": 1, "low": 2, "moderate": 3}, 0),
+                   (clean | {"high": 4, "critical": 5}, 7))
+        for step, scope in (("npm-audit", "full"), ("npm-audit-production", "production")):
+            for findings, status in reports:
+                with self.subTest(step=step, status=status, findings=findings):
+                    payload = json.dumps({"metadata": {"vulnerabilities": findings | {"total": sum(findings.values())}},
+                                          "vulnerabilities": {"private": {"path": PRIVATE_WIN, "message": API_KEY}}})
+                    with tempfile.TemporaryDirectory(dir=self.raw) as private:
+                        receipt, outward = self.execute(f"import sys; print({payload!r}); sys.exit({status})", step=step,
+                                                        category="DEPENDENCY_FAILURE", private=Path(private))
+                    expected = {"step": step, "source": SOURCE.commit, "auditScope": scope, "exit": status,
+                                "classification": "DEPENDENCY_FAILURE" if status else "PASS", "findings": findings}
+                    self.assertEqual({key: receipt[key] for key in expected}, expected)
+                    self.assertGreaterEqual(receipt["seconds"], 0)
+                    self.assertEqual(ci.result_exit(receipt), status)
+                    self.assertNotIn(PRIVATE_WIN, outward)
+                    self.assertNotIn(API_KEY, outward)
+                    self.assertNotIn("vulnerabilities", outward)
+
+    def test_npm_audits_reject_malformed_or_incomplete_reports(self):
+        clean = dict.fromkeys(("info", "low", "moderate", "high", "critical", "total"), 0)
+        missing = {key: value for key, value in clean.items() if key != "high"}
+        cases = ("{broken json", *(json.dumps({"metadata": {"vulnerabilities": scores}})
+                                   for scores in (missing, clean | {"total": 2})),
+                 json.dumps({"error": {"message": API_KEY}, "metadata": {"vulnerabilities": clean}}))
+        for step, scope in (("npm-audit", "full"), ("npm-audit-production", "production")):
+            for index, payload in enumerate(cases):
+                with self.subTest(step=step, case=index):
+                    with tempfile.TemporaryDirectory(dir=self.raw) as private:
+                        receipt, outward = self.execute(f"print({payload!r})", step=step, category="DEPENDENCY_FAILURE",
+                                                        private=Path(private))
+                    self.assertEqual((receipt["step"], receipt["source"], receipt["auditScope"], receipt["exit"]),
+                                     (step, SOURCE.commit, scope, 0))
+                    self.assertEqual(receipt["classification"], "SCREENING_ERROR")
+                    self.assertEqual(ci.result_exit(receipt), 1)
+                    self.assertNotIn("findings", receipt)
+                    self.assertNotIn(payload, outward)
+                    self.assertNotIn(API_KEY, outward)
+
     def test_compiled_counts_and_browser_metadata_are_projected(self):
         cargo = b"test result: ok. 1093 passed; 0 failed; 10 ignored; 0 measured"
         self.assertEqual(test_counts(["cargo", "test"], cargo, 0), {"passed": 1093, "failed": 0, "ignored": 10, "tests": 1103})
@@ -445,6 +496,22 @@ class WorkflowPrivacyContracts(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/ci.yml", manual)
         self.assertIn("retain_artifacts: true", manual)
         self.assertIn("if: inputs.authorization == 'QUALIFY ONLY'", manual)
+
+    def test_dependency_audits_are_required_independently_after_locked_install(self):
+        workflow = (package.ROOT / ".github/workflows/ci.yml").read_text()
+        job = workflow.split("\n  dependencies:\n", 1)[1].split("\n  browsers:\n", 1)[0]
+        installed_guard = "if: ${{ !cancelled() && steps.locked_install.outcome == 'success' }}"
+        steps = [block.strip().splitlines() for block in job.split("\n      - ")[1:]]
+        driver = "run: python -B scripts/v2_p14/ci.py "
+        self.assertEqual([step for step in steps if any(driver in line for line in step)], [
+            [driver + "install-npm"],
+            ["id: locked_install", "        " + driver + "npm-ci"],
+            *[[installed_guard, "        " + driver + name]
+              for name in ("npm-audit", "npm-audit-production", "dependencies")],
+        ])
+        self.assertNotIn("continue-on-error:", job)
+        self.assertNotIn("always()", job)
+        self.assertIn("timeout-minutes: 25", job)
 
     def test_linux_browser_dependencies_and_full_inventory_transitions(self):
         workflow = (package.ROOT / ".github/workflows/ci.yml").read_text()
