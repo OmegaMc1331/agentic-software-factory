@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -12,10 +13,33 @@ import zipfile
 import gates
 import package
 import assemble
+import ci
 import dependencies
 
 
 class QualificationBoundaries(unittest.TestCase):
+    def test_native_job_and_embedded_capture_budgets(self):
+        workflow = (package.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        matrix = workflow.split("\n  native:\n", 1)[1].split("\n  integrity:\n", 1)[0]
+        entries = re.findall(
+            r"^          - os: (\S+)\n            target: (\S+)\n"
+            r"            archive: \S+\n            minutes: (\d+)$",
+            matrix, re.MULTILINE,
+        )
+        self.assertEqual(entries, [
+            ("windows-2025", "x86_64-pc-windows-msvc", "179"),
+            ("macos-15", "aarch64-apple-darwin", "180"),
+            ("macos-15-intel", "x86_64-apple-darwin", "240"),
+        ])
+        self.assertIn("timeout-minutes: ${{ matrix.minutes }}", matrix)
+        linux = workflow.split("\n  linux_native:\n", 1)[1].split("\n  native:\n", 1)[0]
+        self.assertRegex(linux, r"(?m)^    timeout-minutes: 120$")
+        for target, seconds in (("x86_64-pc-windows-msvc", 6600), ("x86_64-apple-darwin", 9000)):
+            with self.subTest(target=target):
+                capture = ci.mode_recipes(Path("private"), target)["embedded-tests"]
+                self.assertEqual(capture.argv[-2:], ["--capture-timeout", str(seconds)])
+                self.assertEqual(capture.timeout, seconds + 60)
+
     def test_generated_package_passes_the_release_checksum_verifier(self):
         verifier = package.ROOT / "scripts/release-checksums.mjs"
         with tempfile.TemporaryDirectory() as folder:
