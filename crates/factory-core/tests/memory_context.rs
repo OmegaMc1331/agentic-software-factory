@@ -3,9 +3,11 @@ use factory_core::{
 };
 use factory_db::FactoryDb;
 use factory_memory::{Error as MemoryError, SourceScreenField};
-use factory_types::memory::*;
+use factory_types::{memory::*, AgentSession, AttemptStatus, TaskAttempt};
 use std::{
     collections::BTreeMap,
+    fs::File,
+    io::Read,
     path::Path,
     process::Command,
     sync::{atomic::AtomicBool, Arc},
@@ -40,6 +42,10 @@ else:
  gate=os.environ.get('ASF_TEST_MEMORY_HANDOFF_GATE')
  if gate:
   deadline=time.monotonic()+25
+  original=os.environ['ASF_TEST_MEMORY_HANDOFF_ORIGINAL']
+  if original in text.splitlines() and 'REPLACEMENT_MEMORY' not in text:
+   with pathlib.Path(gate).with_suffix('.ready').open('x',encoding='ascii',newline='\n') as ready:
+    ready.write(f'{original}:{os.getpid()}\n')
   while not pathlib.Path(gate).exists() and time.monotonic()<deadline: time.sleep(0.02)
   if not pathlib.Path(gate).exists(): raise RuntimeError('Controlled handoff gate deadline exceeded')
  elif 'LONG_BOUNDARY' in text: time.sleep(1.5)
@@ -439,6 +445,107 @@ fn factory_files_source_root(f: &Factory, root: &Path) -> String {
         .primary_root()
         .id
 }
+
+fn acknowledged_worker(path: &Path, marker: &str) -> Option<u32> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut contents = String::new();
+    File::open(path)
+        .ok()?
+        .take(128)
+        .read_to_string(&mut contents)
+        .ok()?;
+    if contents.len() == 128 {
+        return None;
+    }
+    let text = contents
+        .strip_prefix(marker)?
+        .strip_prefix(':')?
+        .strip_suffix('\n')?;
+    let pid: u32 = text.parse().ok()?;
+    (pid > 0 && pid.to_string() == text).then_some(pid)
+}
+
+fn handoff_usage<'a>(
+    usages: &'a [MemoryUsage],
+    session_id: i64,
+    memory_id: &str,
+    revision: i64,
+) -> Option<&'a MemoryUsage> {
+    let [usage] = usages else { return None };
+    if usage.project_id != PROJECT || usage.agent_session_id != session_id || usage.role != "worker"
+    {
+        return None;
+    }
+    let mut records = usage
+        .memories
+        .iter()
+        .filter(|record| record.memory_id == memory_id);
+    let record = records.next()?;
+    (record.revision == revision && records.next().is_none()).then_some(usage)
+}
+
+struct OriginalWorker<'a> {
+    run_id: i64,
+    task_id: i64,
+    profile_id: &'a str,
+    memory_id: &'a str,
+}
+
+impl OriginalWorker<'_> {
+    fn ready_usage<'a>(
+        &self,
+        pid: Option<u32>,
+        session: &AgentSession,
+        attempt: &TaskAttempt,
+        usages: &'a [MemoryUsage],
+    ) -> Option<&'a MemoryUsage> {
+        let pid = pid?;
+        if session.run_id != Some(self.run_id)
+            || session.task_id != Some(self.task_id)
+            || session.attempt_id != Some(attempt.id)
+            || session.agent != self.profile_id
+            || session.role != "worker"
+            || session.status != "running"
+            || session.output_meta.as_ref()?.process_id != Some(pid)
+            || attempt.task_id != self.task_id
+            || attempt.attempt_number != 1
+            || attempt.agent != self.profile_id
+            || attempt.role.as_deref() != Some("worker")
+            || attempt.status != AttemptStatus::Running
+        {
+            return None;
+        }
+        handoff_usage(usages, session.id, self.memory_id, 1)
+    }
+
+    fn at_gate(
+        &self,
+        db: &FactoryDb,
+        acknowledgement: &Path,
+        marker: &str,
+    ) -> Option<(AgentSession, MemoryUsage)> {
+        let pid = acknowledged_worker(acknowledgement, marker)?;
+        let session = db
+            .list_agent_sessions(Some(self.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.output_meta
+                    .as_ref()
+                    .and_then(|output| output.process_id)
+                    == Some(pid)
+            })?;
+        let attempt = db.get_task_attempt(session.attempt_id?).unwrap()?;
+        let usages = db.memory_usage(PROJECT, Some(session.id), None).unwrap();
+        let usage = self
+            .ready_usage(Some(pid), &session, &attempt, &usages)?
+            .clone();
+        Some((session, usage))
+    }
+}
+
 #[test]
 fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attempt() {
     if !in_fixture_process(&[]) {
@@ -446,18 +553,22 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
     }
     let (dir, context, f) = fixture();
     let m = memory(&f);
-    struct ReleaseGate(std::path::PathBuf);
-    impl Drop for ReleaseGate {
+    struct ReleaseGate<'a>(&'a Path);
+    impl Drop for ReleaseGate<'_> {
         fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "release owned fixture");
+            let _ = std::fs::write(self.0, "release owned fixture");
         }
     }
-    let gate = ReleaseGate(dir.path().join(".factory/memory-handoff-gate"));
+    let gate = dir.path().join(".factory/memory-handoff-gate");
+    let acknowledgement = gate.with_extension("ready");
+    let marker = format!("MEMORY_HANDOFF_ORIGINAL_{}", uuid::Uuid::new_v4().simple());
     let mut config = Config::load(dir.path()).unwrap();
-    config.agents.get_mut("worker").unwrap().env.insert(
+    let env = &mut config.agents.get_mut("worker").unwrap().env;
+    env.insert(
         "ASF_TEST_MEMORY_HANDOFF_GATE".into(),
-        gate.0.to_string_lossy().into_owned(),
+        gate.to_string_lossy().into_owned(),
     );
+    env.insert("ASF_TEST_MEMORY_HANDOFF_ORIGINAL".into(), marker.clone());
     config.write_atomic(dir.path()).unwrap();
     drop(f);
     let f = Factory::open_with_execution(dir.path(), context.clone()).unwrap();
@@ -478,7 +589,7 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
             preferred,
         };
     let a = f
-        .save_agent_profile(None, None, profile("Memory A", "", true))
+        .save_agent_profile(None, None, profile("Memory A", &marker, true))
         .unwrap();
     let b = f
         .save_agent_profile(None, None, profile("Memory B", "REPLACEMENT_MEMORY", false))
@@ -491,48 +602,64 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
     current.plan_run(run.id, &cancel).unwrap();
     current.prepare_start(run.id).unwrap();
     let task = current.list_tasks(run.id).unwrap()[0].id;
-    let root = dir.path().to_owned();
-    let running = context.clone();
-    let handle = std::thread::spawn(move || {
-        Factory::open_with_execution(&root, running)
-            .unwrap()
-            .execute_active_run(run.id, &AtomicBool::new(false))
-    });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if database(dir.path())
-            .list_agent_sessions(Some(run.id))
-            .unwrap()
-            .iter()
-            .any(|s| s.role == "worker" && s.status == "running")
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let mut d = input(&m);
-    d.content.push_str(" New continuation convention.");
-    current
-        .project_memory()
-        .unwrap()
-        .update(&m.id, 1, &d, "new handoff context")
-        .unwrap();
-    current
-        .request_agent_handoff(
-            run.id,
-            task,
-            factory_types::HandoffRequest {
-                idempotency_key: "memory-handoff".into(),
-                to_profile_id: b.id.clone(),
-                expected_profile_revision: b.revision,
-                reason: "Continue with current memory".into(),
-            },
-        )
-        .unwrap();
-    std::fs::write(&gate.0, "authorized handoff recorded").unwrap();
-    assert_eq!(handle.join().unwrap().unwrap(), WorkflowResult::Completed);
     let db = database(dir.path());
+    let owner = OriginalWorker {
+        run_id: run.id,
+        task_id: task,
+        profile_id: &a.id,
+        memory_id: &m.id,
+    };
+    let (original, initial_usage, accepted) = std::thread::scope(|scope| {
+        // Release the worker before the scope joins it, including on assertion failure.
+        let release = ReleaseGate(&gate);
+        let handle = scope.spawn(|| {
+            Factory::open_with_execution(dir.path(), context.clone())
+                .unwrap()
+                .execute_active_run(run.id, &AtomicBool::new(false))
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (original, initial_usage) = loop {
+            assert!(
+                Instant::now() < deadline,
+                "ASF_QA_CHECKPOINT:core.handoff.worker_ready"
+            );
+            if let Some(ready) = owner.at_gate(&db, &acknowledgement, &marker) {
+                break ready;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut d = input(&m);
+        d.content.push_str(" New continuation convention.");
+        current
+            .project_memory()
+            .unwrap()
+            .update(&m.id, 1, &d, "new handoff context")
+            .unwrap();
+        let accepted = current
+            .request_agent_handoff(
+                run.id,
+                task,
+                factory_types::HandoffRequest {
+                    idempotency_key: "memory-handoff".into(),
+                    to_profile_id: b.id.clone(),
+                    expected_profile_revision: b.revision,
+                    reason: "Continue with current memory".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(accepted.state, "waiting");
+        assert_eq!(accepted.project_id, PROJECT);
+        assert_eq!((accepted.run_id, accepted.task_id), (run.id, task));
+        assert_eq!(accepted.from_session_id, Some(original.id));
+        assert_eq!(accepted.from_attempt_id, original.attempt_id);
+        assert_eq!(
+            (accepted.target.id.as_str(), accepted.target.revision),
+            (b.id.as_str(), b.revision)
+        );
+        std::fs::write(release.0, "authorized handoff recorded").unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), WorkflowResult::Completed);
+        (original, initial_usage, accepted)
+    });
     let workers = db
         .list_agent_sessions(Some(run.id))
         .unwrap()
@@ -540,17 +667,193 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
         .filter(|s| s.role == "worker")
         .collect::<Vec<_>>();
     assert_eq!(workers.len(), 2);
+    assert_eq!(workers[0].id, original.id);
     assert_eq!(workers[0].agent, a.id);
     assert_eq!(workers[1].agent, b.id);
-    assert_eq!(
-        db.memory_usage(PROJECT, Some(workers[0].id), None).unwrap()[0].memories[0].revision,
-        1
+    assert_eq!(workers[1].task_id, Some(task));
+    let final_usage = db.memory_usage(PROJECT, Some(original.id), None).unwrap();
+    let original_usage = handoff_usage(&final_usage, original.id, &m.id, 1)
+        .expect("ASF_QA_CHECKPOINT:core.handoff.original_usage");
+    assert!(
+        serde_json::to_value(original_usage).unwrap()
+            == serde_json::to_value(initial_usage).unwrap(),
+        "ASF_QA_CHECKPOINT:core.handoff.immutable_usage"
     );
-    assert_eq!(
-        db.memory_usage(PROJECT, Some(workers[1].id), None).unwrap()[0].memories[0].revision,
-        2
+    let replacement = workers[1].id;
+    let replacement_usage = db.memory_usage(PROJECT, Some(replacement), None).unwrap();
+    handoff_usage(&replacement_usage, replacement, &m.id, 2)
+        .expect("ASF_QA_CHECKPOINT:core.handoff.replacement_usage");
+    let completed = db.handoffs(run.id).unwrap();
+    let [completed] = completed.as_slice() else {
+        panic!("ASF_QA_CHECKPOINT:core.handoff.count")
+    };
+    assert_eq!(completed.id, accepted.id);
+    assert_eq!(completed.replacement_session_id, Some(replacement));
+    assert_eq!(completed.state, "completed");
+}
+
+#[test]
+fn handoff_readiness_requires_owned_worker_and_committed_memory() {
+    let owner = OriginalWorker {
+        run_id: 1,
+        task_id: 2,
+        profile_id: "profile-a",
+        memory_id: "original-memory",
+    };
+    let session = AgentSession {
+        id: 3,
+        run_id: Some(owner.run_id),
+        task_id: Some(owner.task_id),
+        attempt_id: Some(4),
+        role: "worker".into(),
+        operation: None,
+        agent: owner.profile_id.into(),
+        mode: factory_types::AgentSessionMode::Automated,
+        command: String::new(),
+        status: "running".into(),
+        started_at: String::new(),
+        finished_at: None,
+        exit_code: None,
+        duration_ms: None,
+        stdout: None,
+        stderr: None,
+        policy_audit: None,
+        output_meta: Some(factory_types::AgentOutputMetadata {
+            process_id: Some(42),
+            ..Default::default()
+        }),
+    };
+    let attempt = TaskAttempt {
+        id: 4,
+        task_id: owner.task_id,
+        attempt_number: 1,
+        agent: owner.profile_id.into(),
+        role: Some("worker".into()),
+        operation: None,
+        status: AttemptStatus::Running,
+        started_at: String::new(),
+        finished_at: None,
+        worktree_path: String::new(),
+        source_base: None,
+        commit_sha: None,
+        exit_code: None,
+        error: None,
+        evidence: None,
+        review: None,
+    };
+    let original = MemoryReference {
+        memory_id: owner.memory_id.into(),
+        revision: 1,
+        content_hash: String::new(),
+    };
+    let usage = MemoryUsage {
+        id: 1,
+        project_id: PROJECT.into(),
+        agent_session_id: session.id,
+        role: "worker".into(),
+        settings_revision: 0,
+        memory_generation: 1,
+        memories: vec![
+            MemoryReference {
+                memory_id: "other-memory".into(),
+                ..original.clone()
+            },
+            original.clone(),
+        ],
+        used_at: String::new(),
+        context_hash: String::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.ready");
+    let marker = "fresh-original";
+    let ready = |worker: &AgentSession, attempt: &TaskAttempt, usages: &[MemoryUsage]| {
+        owner
+            .ready_usage(acknowledged_worker(&path, marker), worker, attempt, usages)
+            .is_some()
+    };
+    let committed = std::slice::from_ref(&usage);
+    assert!(
+        !ready(&session, &attempt, committed),
+        "running without acknowledgement"
     );
-    assert_eq!(db.handoffs(run.id).unwrap()[0].state, "completed");
+    for rejected in [
+        "stale-original:42\n",
+        "replacement-worker:42\n",
+        "fresh-original:43\n",
+        "fresh-original:xx\n",
+    ] {
+        std::fs::write(&path, rejected).unwrap();
+        assert!(
+            !ready(&session, &attempt, committed),
+            "stale, unrelated or malformed acknowledgement"
+        );
+    }
+    std::fs::write(&path, "fresh-original:42\n").unwrap();
+    assert!(!ready(&session, &attempt, &[]), "no committed usage");
+    for other_session in [
+        AgentSession {
+            run_id: Some(9),
+            ..session.clone()
+        },
+        AgentSession {
+            task_id: Some(9),
+            ..session.clone()
+        },
+        AgentSession {
+            attempt_id: Some(9),
+            ..session.clone()
+        },
+        AgentSession {
+            agent: "profile-b".into(),
+            ..session.clone()
+        },
+    ] {
+        assert!(
+            !ready(&other_session, &attempt, committed),
+            "unrelated worker session"
+        );
+    }
+    let replacement_attempt = TaskAttempt {
+        attempt_number: 2,
+        ..attempt.clone()
+    };
+    assert!(
+        !ready(&session, &replacement_attempt, committed),
+        "replacement attempt"
+    );
+    for other_usage in [
+        MemoryUsage {
+            project_id: "other-project".into(),
+            ..usage.clone()
+        },
+        MemoryUsage {
+            agent_session_id: 9,
+            ..usage.clone()
+        },
+        MemoryUsage {
+            memories: vec![MemoryReference {
+                memory_id: "other-memory".into(),
+                ..original.clone()
+            }],
+            ..usage.clone()
+        },
+        MemoryUsage {
+            memories: vec![MemoryReference {
+                revision: 2,
+                ..original
+            }],
+            ..usage.clone()
+        },
+    ] {
+        assert!(
+            !ready(&session, &attempt, &[other_usage]),
+            "unrelated or wrong-revision usage"
+        );
+    }
+    assert!(
+        ready(&session, &attempt, committed),
+        "owned worker with committed revision 1"
+    );
 }
 
 #[test]
