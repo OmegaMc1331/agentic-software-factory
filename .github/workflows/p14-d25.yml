@@ -1,0 +1,35 @@
+name: P14-D25 Intel Memory handoff observation
+
+on:
+  push:
+    branches: [codex/v2-p14-d25-diagnostics]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p14-d25-diagnostics
+  cancel-in-progress: false
+
+jobs:
+  intel-memory:
+    if: github.repository_id == '1331414491' && github.event.created && github.run_attempt == 1
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          path: d25-source
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 1d29516c592b75eaac142711f52f194b91c4f5c3
+          path: d24-toolchain
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.5'
+      - run: python -I -B scripts/diagnostics/p14_d25.py
+        working-directory: d25-source

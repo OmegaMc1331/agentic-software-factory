@@ -14,6 +14,8 @@ use std::{
 
 #[path = "support/memory_fixture.rs"]
 mod memory_fixture;
+#[path = "support/memory_handoff_observation.rs"]
+mod memory_handoff_observation;
 use memory_fixture::in_fixture_process;
 
 const PROJECT: &str = "p_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -39,12 +41,26 @@ elif mode=='reviewer':
 else:
  gate=os.environ.get('ASF_TEST_MEMORY_HANDOFF_GATE')
  if gate:
+  worker='b' if 'REPLACEMENT_MEMORY' in text else 'a'
+  def observe(field,value=''):
+   try:
+    pathlib.Path(gate).with_suffix('.'+worker+'_'+field).write_text(value,encoding='ascii')
+   except OSError:
+    pass
+  observe('invoked')
+  records=mem['records']
+  if len(records)==1 and type(rev:=records[0].get('revision')) is int and 0<rev<=9999:
+   observe('input_revision',str(rev))
+  if pathlib.Path(gate).exists(): observe('preopened')
+  observe('arrived')
   deadline=time.monotonic()+25
   while not pathlib.Path(gate).exists() and time.monotonic()<deadline: time.sleep(0.02)
   if not pathlib.Path(gate).exists(): raise RuntimeError('Controlled handoff gate deadline exceeded')
+  observe('gate_left')
  elif 'LONG_BOUNDARY' in text: time.sleep(1.5)
  filename='replacement.py' if 'REPLACEMENT_MEMORY' in text else 'result.py'
  pathlib.Path(filename).write_text('ADAPTER = True\n',encoding='utf8')
+ if gate: observe('result_ready')
  print(json.dumps({'commands':[],'summary':'Controlled source change; supplied memory revisions '+','.join(str(m['revision']) for m in mem['records']),'tests':[]}))
 "#;
 fn git(root: &Path, args: &[&str]) {
@@ -444,8 +460,18 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
     if !in_fixture_process(&[]) {
         return;
     }
+    use memory_handoff_observation::{
+        at, bit, elapsed, emit, state, Check, GateObservations, OwnWorkspace,
+    };
+    memory_handoff_observation::install();
+    let began = Instant::now();
+    let mut workspace = OwnWorkspace::default();
     let (dir, context, f) = fixture();
+    workspace.bind(dir.path());
+    bit("fixture_initialized", true);
+    at(Check::MemoryCreate);
     let m = memory(&f);
+    emit("initial_revision", m.revision);
     struct ReleaseGate(std::path::PathBuf);
     impl Drop for ReleaseGate {
         fn drop(&mut self) {
@@ -453,13 +479,18 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
         }
     }
     let gate = ReleaseGate(dir.path().join(".factory/memory-handoff-gate"));
+    let observations = GateObservations(&gate.0);
+    at(Check::ConfigRead);
     let mut config = Config::load(dir.path()).unwrap();
+    at(Check::ConfigAgent);
     config.agents.get_mut("worker").unwrap().env.insert(
         "ASF_TEST_MEMORY_HANDOFF_GATE".into(),
         gate.0.to_string_lossy().into_owned(),
     );
+    at(Check::ConfigWrite);
     config.write_atomic(dir.path()).unwrap();
     drop(f);
+    at(Check::ReopenFixture);
     let f = Factory::open_with_execution(dir.path(), context.clone()).unwrap();
     let profile =
         |name: &str, instructions: &str, preferred: bool| factory_types::AgentProfileInput {
@@ -477,29 +508,42 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
             automatic_delegation: true,
             preferred,
         };
+    at(Check::ProfileACreate);
     let a = f
         .save_agent_profile(None, None, profile("Memory A", "", true))
         .unwrap();
+    bit("profile_a_created", true);
+    at(Check::ProfileBCreate);
     let b = f
         .save_agent_profile(None, None, profile("Memory B", "REPLACEMENT_MEMORY", false))
         .unwrap();
+    bit("profile_b_created", true);
+    at(Check::OpenCurrent);
     let current = Factory::open_with_execution(dir.path(), context.clone()).unwrap();
+    at(Check::BeginRun);
     let run = current
         .begin_run("Database adapter LONG_BOUNDARY", None)
         .unwrap();
     let cancel = AtomicBool::new(false);
+    at(Check::Planning);
     current.plan_run(run.id, &cancel).unwrap();
+    bit("planning_completed", true);
+    at(Check::PrepareStart);
     current.prepare_start(run.id).unwrap();
+    bit("prepare_start_completed", true);
+    at(Check::TaskSelect);
     let task = current.list_tasks(run.id).unwrap()[0].id;
     let root = dir.path().to_owned();
     let running = context.clone();
     let handle = std::thread::spawn(move || {
-        Factory::open_with_execution(&root, running)
-            .unwrap()
-            .execute_active_run(run.id, &AtomicBool::new(false))
+        at(Check::WorkerFactory);
+        let worker_factory = Factory::open_with_execution(&root, running).unwrap();
+        at(Check::ExecuteRun);
+        worker_factory.execute_active_run(run.id, &AtomicBool::new(false))
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
+        at(Check::WorkerRegistrationRead);
         if database(dir.path())
             .list_agent_sessions(Some(run.id))
             .unwrap()
@@ -508,17 +552,23 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
         {
             break;
         }
+        at(Check::WorkerStartupDeadline);
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
+    elapsed("worker_registered_ms", began.elapsed());
     let mut d = input(&m);
     d.content.push_str(" New continuation convention.");
-    current
-        .project_memory()
-        .unwrap()
-        .update(&m.id, 1, &d, "new handoff context")
-        .unwrap();
-    current
+    bit("a_arrived_before_update", observations.saw("a_arrived"));
+    let updated = {
+        at(Check::MemoryUpdateOpen);
+        let service = current.project_memory().unwrap();
+        at(Check::MemoryUpdate);
+        service.update(&m.id, 1, &d, "new handoff context").unwrap()
+    };
+    emit("updated_revision", updated.revision);
+    at(Check::HandoffRequest);
+    let requested = current
         .request_agent_handoff(
             run.id,
             task,
@@ -530,8 +580,23 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
             },
         )
         .unwrap();
+    bit("handoff_selected_b", requested.target.id == b.id);
+    emit("handoff_request_state", state(&requested.state));
+    at(Check::GateRelease);
     std::fs::write(&gate.0, "authorized handoff recorded").unwrap();
-    assert_eq!(handle.join().unwrap().unwrap(), WorkflowResult::Completed);
+    elapsed("gate_released_ms", began.elapsed());
+    at(Check::WorkerJoin);
+    let joined = handle.join().unwrap();
+    emit(
+        "workflow_result",
+        memory_handoff_observation::workflow_result(&joined),
+    );
+    at(Check::WorkflowResult);
+    let workflow = joined.unwrap();
+    at(Check::WorkflowCompleted);
+    assert_eq!(workflow, WorkflowResult::Completed);
+    elapsed("workflow_completed_ms", began.elapsed());
+    at(Check::ReadWorkerSessions);
     let db = database(dir.path());
     let workers = db
         .list_agent_sessions(Some(run.id))
@@ -539,18 +604,55 @@ fn safe_profile_handoff_retrieves_new_revision_without_rewriting_original_attemp
         .into_iter()
         .filter(|s| s.role == "worker")
         .collect::<Vec<_>>();
+    emit("worker_sessions", workers.len());
+    at(Check::WorkerCount);
     assert_eq!(workers.len(), 2);
+    emit("a_session_state", state(&workers[0].status));
+    emit("b_session_state", state(&workers[1].status));
+    bit(
+        "a_process_reaped",
+        workers[0]
+            .output_meta
+            .as_ref()
+            .is_some_and(|meta| meta.process_tree_cleanup_confirmed),
+    );
+    bit(
+        "b_process_reaped",
+        workers[1]
+            .output_meta
+            .as_ref()
+            .is_some_and(|meta| meta.process_tree_cleanup_confirmed),
+    );
+    at(Check::OriginalProfile);
+    bit("original_profile_is_a", workers[0].agent == a.id);
     assert_eq!(workers[0].agent, a.id);
+    at(Check::ReplacementProfile);
+    bit("replacement_profile_is_b", workers[1].agent == b.id);
     assert_eq!(workers[1].agent, b.id);
-    assert_eq!(
-        db.memory_usage(PROJECT, Some(workers[0].id), None).unwrap()[0].memories[0].revision,
-        1
-    );
-    assert_eq!(
-        db.memory_usage(PROJECT, Some(workers[1].id), None).unwrap()[0].memories[0].revision,
-        2
-    );
-    assert_eq!(db.handoffs(run.id).unwrap()[0].state, "completed");
+    at(Check::OriginalUsageRead);
+    let original_usage = db.memory_usage(PROJECT, Some(workers[0].id), None).unwrap();
+    emit("original_usage_rows", original_usage.len());
+    at(Check::OriginalUsageRow);
+    let original_revision = original_usage[0].memories[0].revision;
+    emit("original_revision", original_revision);
+    at(Check::OriginalRevision);
+    assert_eq!(original_revision, 1);
+    at(Check::ReplacementUsageRead);
+    let replacement_usage = db.memory_usage(PROJECT, Some(workers[1].id), None).unwrap();
+    emit("replacement_usage_rows", replacement_usage.len());
+    at(Check::ReplacementUsageRow);
+    let replacement_revision = replacement_usage[0].memories[0].revision;
+    emit("replacement_revision", replacement_revision);
+    at(Check::ReplacementRevision);
+    assert_eq!(replacement_revision, 2);
+    at(Check::HandoffStateRead);
+    let handoffs = db.handoffs(run.id).unwrap();
+    emit("handoff_rows", handoffs.len());
+    at(Check::HandoffStateRow);
+    let persisted = &handoffs[0].state;
+    emit("persisted_handoff_state", state(persisted));
+    at(Check::HandoffCompleted);
+    assert_eq!(persisted, "completed");
 }
 
 #[test]

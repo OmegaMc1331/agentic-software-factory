@@ -1,5 +1,6 @@
 //! Test-only subprocess isolation for fixtures using production Memory discovery.
 
+use super::memory_handoff_observation as observation;
 use std::{
     ffi::OsStr,
     io::{Read, Seek, SeekFrom},
@@ -40,6 +41,7 @@ pub fn in_fixture_process(fixture_env: &[(&str, &str)]) -> bool {
         );
         return true;
     }
+    let observed = test == observation::CASE;
 
     // Preserve the R9 API fixture's runtime allowlist and Git isolation. Use
     // a private file so the timeout can be enforced without pipe deadlocks.
@@ -76,19 +78,42 @@ pub fn in_fixture_process(fixture_env: &[(&str, &str)]) -> bool {
     let mut child = command
         .spawn()
         .expect("ASF_QA_CHECKPOINT:core.fixture.process");
-    let deadline = Instant::now() + CHILD_LIMIT;
+    let started = Instant::now();
+    let deadline = started + CHILD_LIMIT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             result => {
                 let _ = child.kill();
-                let _ = child.wait();
+                let reaped = child.wait();
+                if observed {
+                    observation::emit(
+                        "child_supervision",
+                        if result.is_err() {
+                            "wait_error"
+                        } else {
+                            "deadline"
+                        },
+                    );
+                    observation::bit("fixture_child_reaped", reaped.is_ok());
+                    observation::emit(
+                        "fixture_child_exit",
+                        reaped.ok().and_then(|status| status.code()).unwrap_or(-1),
+                    );
+                    observation::elapsed("fixture_child_ms", started.elapsed());
+                }
                 assert!(result.is_err(), "ASF_QA_CHECKPOINT:core.fixture.timeout");
                 panic!("ASF_QA_CHECKPOINT:core.fixture.process");
             }
         }
     };
+    if observed {
+        observation::emit("child_supervision", "exited");
+        observation::bit("fixture_child_reaped", true);
+        observation::emit("fixture_child_exit", status.code().unwrap_or(-1));
+        observation::elapsed("fixture_child_ms", started.elapsed());
+    }
     output
         .seek(SeekFrom::Start(0))
         .expect("ASF_QA_CHECKPOINT:core.fixture.capture");
@@ -103,7 +128,16 @@ pub fn in_fixture_process(fixture_env: &[(&str, &str)]) -> bool {
     );
     let transcript = String::from_utf8_lossy(&bytes);
     for line in transcript.lines() {
-        if let Some(detail) = line.trim().strip_prefix("ASF_QA_DETAIL:") {
+        if let Some(detail) = line.strip_prefix(observation::PREFIX) {
+            if observed
+                && detail.len() <= 95
+                && detail
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_=".contains(&b))
+            {
+                eprintln!("{}{detail}", observation::PREFIX);
+            }
+        } else if let Some(detail) = line.trim().strip_prefix("ASF_QA_DETAIL:") {
             if detail.starts_with("core.")
                 && detail.len() <= 130
                 && detail
