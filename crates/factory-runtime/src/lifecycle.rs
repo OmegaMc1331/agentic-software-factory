@@ -1,5 +1,5 @@
 use super::*;
-use factory_types::{MissionLifecycle, MissionLifecycleState, RunStatus};
+use factory_types::{MissionLifecycle, MissionLifecycleState};
 
 fn database(runtime: &Runtime) -> Result<FactoryDb, RuntimeError> {
     FactoryDb::open(&runtime.root.join(".factory/db.sqlite3"))
@@ -62,12 +62,7 @@ impl Runtime {
                     "application_shutdown",
                 )?;
             } else {
-                match self.factory()?.request_cancellation(run) {
-                    Ok(()) => {}
-                    Err(FactoryError::InvalidRunState(id, status))
-                        if id == run && status == RunStatus::Cancelled.as_str() => {}
-                    Err(error) => return Err(error.into()),
-                }
+                self.request_owned_cancellation(run)?;
             }
             Ok(())
         })();

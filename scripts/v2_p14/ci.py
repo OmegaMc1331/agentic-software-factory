@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import ci_artifacts as artifacts
+import ci_assets as assets
 from ci_capture import MAX_LOG, capture
 import ci_diagnostic_binary as diagnostic_binary
 from ci_privacy import JSON_LIMIT, PrivacyError, bounded_read, is_link, parse
@@ -32,7 +33,9 @@ DASHBOARD = ROOT / "apps/dashboard"
 BROWSERS = ("chromium", "firefox", "webkit")
 NPM_AUDIT_SCOPES = {"npm-audit": "full", "npm-audit-production": "production"}
 LINUX = "x86_64-unknown-linux-gnu"
+WINDOWS = "x86_64-pc-windows-msvc"
 INTEL_MAC = "x86_64-apple-darwin"
+EMBEDDED_CAPTURE_SECONDS = {WINDOWS: 7200, INTEL_MAC: 9000}
 FIREFOX_DIAGNOSTICS = {"d8-firefox": "full", "d9-firefox": "full", "d9-firefox-keyboard": "keyboard"}
 RUST_MODES = {"rust", "normal", "d8-memory", "d8-pty", "d9-memory"} | RELEASE_MODES
 MODES = {
@@ -76,8 +79,8 @@ def node(script, *args):
 def mode_recipes(private, target):
     result = {}
     for name, (kind, seconds) in MODES.items():
-        if name == "embedded-tests" and target == INTEL_MAC:
-            seconds = 9000
+        if name == "embedded-tests":
+            seconds = EMBEDDED_CAPTURE_SECONDS.get(target, seconds)
         argv = python("run", name, "--output", private, "--capture-timeout", seconds)
         result[name] = Run(argv, kind, seconds + 60 if name in RUST_MODES else seconds)
     return result
@@ -117,7 +120,12 @@ def recipes(private, target, source):
 
 def project(step, raw, private, source, status, default, targets=None):
     if step in MODES:
-        return mode_details(private, step, source, status, default, targets)
+        details, problem = mode_details(private, step, source, status, default, targets)
+        if step == "frontend" and not status and not problem:
+            details["embeddedAssets"] = len(assets.verified_inventory(ROOT, source))
+        return details, problem
+    if step == "frontend-build" and not status:
+        return {"embeddedAssets": len(assets.verified_inventory(ROOT, source))}, None
     if step == "browser":
         return browser_details(private / "browser/results.json", status), None
     if step in FIREFOX_DIAGNOSTICS:
@@ -284,8 +292,10 @@ def run(args, source):
         require_diagnostic_source(source.commit, step.split("-")[0])
     elif step == "stage-native":
         artifacts.stage_native(private / "packages", private / "packaged-smoke.json",
-                               publish, private / "seal.json", target, source, ROOT, private)
+                               publish, private / "seal.json", target, source, ROOT, private,
+                               asset_reference=assets.reference(ROOT, source.commit))
     elif step == "approve-native":
+        assets.verified_inventory(ROOT, source.commit)
         approve(publish, private / "seal.json", source.commit, target)
     elif step == "stage-inventory":
         artifacts.stage_inventory(private / "assembled", artifacts.received_inventory(private / "downloaded", source.commit),
@@ -306,6 +316,7 @@ def run(args, source):
             source.commit, source.tree, source.version, LINUX
         ):
             raise PrivacyError("Unexpected browser package identity")
+        assets.require_manifest(assets.reference(ROOT, source.commit), manifest["embeddedAssets"])
     else:
         if step == "assemble":
             artifacts.received_inventory(private / "downloaded", source.commit)

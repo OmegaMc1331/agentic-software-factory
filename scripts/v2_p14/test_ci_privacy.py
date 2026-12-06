@@ -14,6 +14,7 @@ from unittest.mock import patch
 import zipfile
 
 import ci
+import ci_assets as assets
 import ci_artifacts as artifacts
 from ci_capture import command_args
 from ci_privacy import PrivacyError, digest, encode, screen
@@ -27,6 +28,12 @@ PRIVATE_WIN = "/".join(("C:", "Users", "fixture-private-person", "work", "exampl
 PRIVATE_UNIX = "/" + "/".join(("home", "fixture-private-person", "work", "example.rs"))
 PRIVATE_SESSION = "/".join((".cod" + "ex", "sessions", "synthetic.jsonl"))
 API_KEY = "sk" + "-proj-" + "SyntheticTestOnly" * 3
+FIXTURE_ASSETS = {name: b"<html>Public fixture</html>\n" for name in ("index.html", "projects.html", "workspace.html")}
+
+
+def asset_rows(contents):
+    return [{"path": name, "bytes": len(data), "sha256": digest(data)}
+            for name, data in sorted(contents.items())]
 
 
 class PrivacyContracts(unittest.TestCase):
@@ -90,16 +97,17 @@ class PrivacyContracts(unittest.TestCase):
         self.assertNotIn(b"synthetic-private-response-body", result.stdout + result.stderr)
         self.assertFalse(self.publish.exists())
 
-    def fixture(self, target=WINDOWS, *, binary_suffix=b"", notices=b"Public fixture notices\n"):
+    def fixture(self, target=WINDOWS, *, binary_suffix=b"", notices=b"Public fixture notices\n", asset_contents=None):
         fixture = self.root / target
         fixture.mkdir()
         asset = fixture / "apps/dashboard/dist"
         asset.mkdir(parents=True)
-        assets = []
-        for name in ("index.html", "projects.html", "workspace.html"):
-            public = b"<html>Public fixture</html>\n"
-            (asset / name).write_bytes(public)
-            assets.append({"path": name, "bytes": len(public), "sha256": digest(public)})
+        asset_contents = FIXTURE_ASSETS if asset_contents is None else asset_contents
+        for name, public in asset_contents.items():
+            path = asset / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(public)
+        assets = asset_rows(asset_contents)
         _, _, name, executable = package.TARGETS[target]
         launcher = package.launcher_name(target)
         static = {doc: f"docs/v2/release/{doc}" for doc in package.DOCUMENTS}
@@ -151,7 +159,8 @@ class PrivacyContracts(unittest.TestCase):
         return fixture, packages, archive, smoke
 
     def stage_native(self, fixture, packages, _archive, smoke, target=WINDOWS):
-        artifacts.stage_native(packages, smoke, self.publish, self.seal, target, SOURCE, fixture, self.raw)
+        artifacts.stage_native(packages, smoke, self.publish, self.seal, target, SOURCE, fixture, self.raw,
+                               asset_reference=asset_rows(FIXTURE_ASSETS))
 
     def rejected(self, fixture, packages, archive, smoke, target=WINDOWS):
         with self.assertRaises(PrivacyError):
@@ -378,6 +387,151 @@ class PrivacyContracts(unittest.TestCase):
                                                        "failedTestIndex": 1, "assertionCode": "HTTP_STATUS", "httpStatus": 401})
         self.assertFalse(self.publish.exists())
 
+    def node_tap(self, cases):
+        script = self.raw / "reporter.test.mjs"
+        script.write_text("import { describe, test } from 'node:test';\n" + cases, encoding="utf-8")
+        return subprocess.run(["node", "--test", "--test-reporter=tap", str(script)], capture_output=True, timeout=15)
+
+    def frontend_receipt(self, raw, status):
+        private = Path(tempfile.mkdtemp(dir=self.raw, prefix="tap-"))
+        (private / "frontend-tests-1.log").write_bytes(raw)
+        record = {"sourceCommit": SOURCE.commit, "testId": "frontend-tests", "sourceUnchanged": True,
+                  "result": "FAIL" if status else "PASS", "commands": [
+                      {"exit": status, "durationSeconds": 0.1, "argv": ["npm", "test"], "sha256": digest(raw)}]}
+        (private / "frontend-tests-results.json").write_bytes(encode(record))
+        return self.execute(f"raise SystemExit({status})", step="frontend-tests", category="TEST_FAILURE", private=private)
+
+    def test_node_tap_inventory_is_projected_without_nested_names(self):
+        run = self.node_tap(f"""
+          describe('suite', () => {{
+            for (let i = 0; i < 571; i++) test('simple ' + i, () => {{}});
+            test({json.dumps(PRIVATE_WIN)}, () => console.log('# tests 999'));
+          }});
+        """)
+        self.assertEqual(run.returncode, 0)
+        receipt, outward = self.frontend_receipt(run.stdout, run.returncode)
+        self.assertEqual(receipt["classification"], "PASS")
+        self.assertEqual(receipt["source"], SOURCE.commit)
+        self.assertEqual(receipt["commands"], [{"commandIndex": 1, "exit": 0, "seconds": 0.1, "tests": 572,
+                                               "suites": 1, "passed": 572, "failed": 0, "ignored": 0,
+                                               "cancelled": 0, "todo": 0}])
+        self.assertNotIn("fixture-private-person", outward)
+        self.assertNotIn("999", outward)
+
+    def test_node_tap_distinguishes_failure_cancellation_skip_and_todo(self):
+        run = self.node_tap("""
+          describe('mixed', () => {
+            test('passes', () => {});
+            test('skips', {skip: true}, () => {});
+            test('todo', {todo: true}, () => { throw new Error('planned'); });
+            test('fails', () => { throw new Error('fixture failure'); });
+          });
+          test('timeout', {timeout: 10}, () => new Promise(resolve => setTimeout(resolve, 100)));
+        """)
+        self.assertEqual(run.returncode, 1)
+        receipt, outward = self.frontend_receipt(run.stdout, run.returncode)
+        self.assertEqual((receipt["exit"], receipt["classification"]), (1, "TEST_FAILURE"))
+        self.assertEqual(receipt["commands"][0], {"commandIndex": 1, "exit": 1, "seconds": 0.1,
+                                                 "tests": 5, "suites": 1, "passed": 1, "failed": 1,
+                                                 "ignored": 1, "cancelled": 1, "todo": 1,
+                                                 "failureCategory": "TEST_FAILURE"})
+        self.assertNotIn("fixture failure", outward)
+        with self.assertRaises(PrivacyError):
+            test_counts(["npm", "test"], run.stdout, 0, require_tap=True)
+
+    def test_node_tap_rejects_truncation_ambiguity_and_inconsistent_exits(self):
+        run = self.node_tap("describe('suite', () => { test('pass', () => {}); });")
+        self.assertEqual(run.returncode, 0)
+        raw = run.stdout.replace(b"\r\n", b"\n")
+        cases = {
+            "truncated": raw.rsplit(b"# duration_ms", 1)[0],
+            "missing-record": b"TAP version 13\n" + raw[raw.find(b"\n1..1") + 1:],
+            "ambiguous": raw + b"# tests 1\n",
+            "malformed": raw.replace(b"# suites 1", b"# suites invalid"),
+            "wrong-plan": raw.replace(b"\n1..1", b"\n1..2"),
+            "wrong-total": raw.replace(b"# pass 1", b"# pass 2"),
+            "wrong-nested-plan": raw.replace(b"    1..1", b"    1..2"),
+            "legacy-is-ineligible": b"Tests 572 passed (572)\n",
+        }
+        for name, invalid in cases.items():
+            with self.subTest(name=name):
+                receipt, _ = self.frontend_receipt(invalid, 0)
+                self.assertEqual((receipt["exit"], receipt["classification"], ci.result_exit(receipt)), (0, "SCREENING_ERROR", 1))
+        receipt, _ = self.frontend_receipt(raw, 0)
+        self.assertEqual((receipt["exit"], receipt["classification"], ci.result_exit(receipt)), (0, "INCOMPLETE_EVIDENCE", 1))
+        with self.assertRaises(PrivacyError):
+            test_counts(["npm", "test"], raw, 1, require_tap=True)
+
+    def test_crlf_self_consistent_package_is_rejected_by_publication_step(self):
+        expected = FIXTURE_ASSETS | {name: b"License text\n" for name in ("licenses/inter-OFL.txt", "licenses/jetbrains-mono-OFL.txt")}
+        crlf = {name: data.replace(b"\n", b"\r\n") for name, data in expected.items()}
+        fixture, packages, archive, smoke = self.fixture(asset_contents=crlf)
+        self.assertEqual(artifacts.inspect_distribution(archive.read_bytes(), WINDOWS, SOURCE, fixture, self.raw)[1], 5)
+        private = self.root / "asf-p14/private"
+        private.mkdir(parents=True)
+        packages.rename(private / "packages")
+        smoke.rename(private / "packaged-smoke.json")
+        with (patch.object(ci, "ROOT", fixture), patch.object(assets, "reference", return_value=asset_rows(expected)),
+              patch.dict(os.environ, {"RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.gh_output)})):
+            with self.assertRaises(PrivacyError):
+                ci.run(SimpleNamespace(step="stage-native", target=WINDOWS), SOURCE)
+        self.assertFalse((private / "seal.json").exists())
+        self.assertFalse((private.parent / "public").exists())
+        self.assertFalse(self.gh_output.exists())
+
+    def test_approved_empty_js_is_preserved_and_changed_or_missing_assets_fail(self):
+        expected = FIXTURE_ASSETS | {f"assets/empty-{number}.js": b"" for number in range(4)}
+        fixture, _, _, _ = self.fixture(asset_contents=expected)
+        dist = fixture / "apps/dashboard/dist"
+        approved = asset_rows(expected)
+        assets.inspect_assets(fixture, approved)
+        empty = dist / "assets/empty-0.js"
+        empty.write_bytes(b"changed")
+        with self.assertRaises(PrivacyError):
+            assets.inspect_assets(fixture, approved)
+        empty.unlink()
+        with self.assertRaises(PrivacyError):
+            assets.inspect_assets(fixture, approved)
+        empty.write_bytes(b"")
+        extra = dist / "assets/extra.js"
+        extra.write_bytes(b"")
+        with self.assertRaises(PrivacyError):
+            assets.inspect_assets(fixture, approved)
+
+    def test_asset_reference_is_bound_to_committed_frontend_inputs(self):
+        root = self.raw / "asset-source"
+        root.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE, timeout=15).decode().strip()
+
+        git("init", "-q")
+        dashboard = root / "apps/dashboard"
+        dashboard.mkdir(parents=True)
+        template = dashboard / "index.html"
+        template.write_bytes(b"first template\n")
+        (root / ".gitattributes").write_bytes(b"apps/dashboard/index.html text eol=lf\n")
+        (root / ".node-version").write_bytes(b"24.22.1\n")
+        git("add", ".")
+        identity = ["-c", "user.name=Asset Test", "-c", "user.email=asset-test@example.test", "-c", "commit.gpgsign=false"]
+        git(*identity, "commit", "-qm", "Initial frontend inputs")
+        original = json.loads((ci.ROOT / assets.REFERENCE).read_bytes())
+        original["frontendInputObjects"] = assets.input_objects(root, git("rev-parse", "HEAD"))
+        reference = root / assets.REFERENCE
+        reference.parent.mkdir(parents=True)
+        reference.write_bytes(encode(original))
+        git("add", assets.REFERENCE)
+        git(*identity, "commit", "-qm", "Reviewed reference fixture")
+        approved = git("rev-parse", "HEAD")
+        self.assertEqual(assets.reference(root, approved), original["assets"])
+        template.write_bytes(b"changed template\n")
+        git("add", ".")
+        git(*identity, "commit", "-qm", "Change input without revalidating its reference")
+        with self.assertRaisesRegex(PrivacyError, "Stale frontend asset reference"):
+            assets.reference(root, git("rev-parse", "HEAD"))
+        with self.assertRaisesRegex(PrivacyError, "checkout source mismatch"):
+            assets.reference(root, approved)
+
     def test_output_limit_and_source_maps_fail_closed(self):
         result, public = self.execute(f"print({API_KEY!r} * 1000)", limit=200)
         self.assertEqual(result["classification"], "OUTPUT_LIMIT")
@@ -421,7 +575,8 @@ class PrivacyContracts(unittest.TestCase):
         self.assertFalse((self.root / "unsafe").exists())
 
     def browser_unpack(self):
-        with patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}):
+        with (patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}),
+              patch.object(assets, "reference", return_value=asset_rows(FIXTURE_ASSETS))):
             return ci.run(SimpleNamespace(step="browser-unpack", target=None), SOURCE)
 
     def browser_download(self, *, source=SOURCE.commit, replace_checksum=False):

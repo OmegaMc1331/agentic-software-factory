@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use factory_agent::Utf8StreamDecoder;
 use factory_core::{Factory, FactoryError, FACTORY_DIR};
 use factory_db::FactoryDb;
-use factory_types::{AgentSession, AgentSessionMode, RecipeSnapshot, Run, WorkflowTeam};
+use factory_types::{AgentSession, AgentSessionMode, RecipeSnapshot, Run, RunStatus, WorkflowTeam};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -872,8 +872,21 @@ impl Runtime {
                 .ok_or(RuntimeError::NotActive(run_id))?
         };
         cancel.store(true, Ordering::Relaxed);
-        self.factory()?.request_cancellation(run_id)?;
-        Ok(())
+        self.request_owned_cancellation(run_id)
+    }
+
+    fn request_owned_cancellation(&self, run_id: i64) -> Result<(), RuntimeError> {
+        // The owned worker can persist Cancelled after observing the signal
+        // and before the request reaches the durable state transition.
+        match self.factory()?.request_cancellation(run_id) {
+            Ok(()) => Ok(()),
+            Err(FactoryError::InvalidRunState(id, status))
+                if id == run_id && status == RunStatus::Cancelled.as_str() =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn active_operations(&self) -> Vec<ActiveOperation> {
@@ -1226,6 +1239,51 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn cancel_acknowledges_owned_run_already_cancelled_by_its_worker() {
+        let dir = TempDir::new().unwrap();
+        Factory::init(dir.path()).unwrap();
+        let runtime = Runtime::new(dir.path()).unwrap();
+        let db = FactoryDb::open(&dir.path().join(FACTORY_DIR).join("db.sqlite3")).unwrap();
+        let run = db
+            .create_run_with_status("Cancel during planning", None, RunStatus::Planning)
+            .unwrap();
+        let cancel = runtime.reserve(run.id, OperationKind::Planning).unwrap();
+
+        db.set_run_status(run.id, RunStatus::Cancelled).unwrap();
+        runtime.cancel_workflow(run.id).unwrap();
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(
+            db.get_run(run.id).unwrap().unwrap().status,
+            RunStatus::Cancelled
+        );
+        runtime.clone().release(run.id);
+        assert!(runtime.active_operations().is_empty());
+        assert!(
+            matches!(runtime.cancel_workflow(run.id), Err(RuntimeError::NotActive(id)) if id == run.id)
+        );
+        assert!(matches!(
+            runtime.start_workflow(run.id),
+            Err(RuntimeError::Factory(FactoryError::InvalidRunState(id, state)))
+                if id == run.id && state == RunStatus::Cancelled.as_str()
+        ));
+
+        let completed = db
+            .create_run_with_status("Finish before cancellation", None, RunStatus::Planning)
+            .unwrap();
+        runtime
+            .reserve(completed.id, OperationKind::Planning)
+            .unwrap();
+        db.set_run_status(completed.id, RunStatus::Completed)
+            .unwrap();
+        assert!(matches!(
+            runtime.cancel_workflow(completed.id),
+            Err(RuntimeError::Factory(FactoryError::InvalidRunState(id, state)))
+                if id == completed.id && state == RunStatus::Completed.as_str()
+        ));
+        runtime.release(completed.id);
+    }
 
     #[test]
     fn repeated_shutdown_preserves_legacy_planner_cancellation_while_draining() {

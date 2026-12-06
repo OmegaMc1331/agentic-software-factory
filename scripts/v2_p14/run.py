@@ -9,6 +9,7 @@ import subprocess
 import time
 
 from ci_capture import capture
+from ci_assets import verified_inventory
 from ci_python import contract_selector
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,7 +47,7 @@ MODES["d9-memory"] = [
 
 
 def tracked_fingerprint():
-    result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "crates", "apps/dashboard", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".node-version", ".github/workflows", "scripts", "install.ps1", "install.sh", "docs/v2/release/INSTALLATION.md", "docs/v2/release/UPGRADE.md", "docs/v2/release/SECURITY.md", "docs/v2/release/KNOWN-ISSUES.md", "docs/v2/release/USER-GUIDE.md"], cwd=ROOT, capture_output=True, check=True)
+    result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "crates", "apps/dashboard", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".node-version", ".gitattributes", ".github/workflows", "scripts", "install.ps1", "install.sh", "docs/v2/release/INSTALLATION.md", "docs/v2/release/UPGRADE.md", "docs/v2/release/SECURITY.md", "docs/v2/release/KNOWN-ISSUES.md", "docs/v2/release/USER-GUIDE.md"], cwd=ROOT, capture_output=True, check=True)
     digest = hashlib.sha256()
     for name in sorted(set(result.stdout.split(b"\0")) - {b""}):
         file = ROOT / os.fsdecode(name)
@@ -100,7 +101,8 @@ def main():
     record = args.output / (args.mode + "-results.json")
     if record.exists():
         raise SystemExit("Preserve prior evidence; choose a new output directory")
-    result = {"schemaVersion": 1, "testId": args.mode, "sourceCommit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "startedAt": datetime.datetime.now(datetime.UTC).isoformat(), "environment": {"platform": platform.platform(), "architecture": platform.machine()}, "sourceFingerprint": tracked_fingerprint(), "commands": []}
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    result = {"schemaVersion": 1, "testId": args.mode, "sourceCommit": source, "startedAt": datetime.datetime.now(datetime.UTC).isoformat(), "environment": {"platform": platform.platform(), "architecture": platform.machine()}, "sourceFingerprint": tracked_fingerprint(), "commands": []}
     public_ci = os.environ.get("ASF_P14_PUBLIC_CI") == "1"
     environment = {**os.environ, "CARGO_INCREMENTAL": "0"}
     deadline = time.monotonic() + args.capture_timeout
@@ -119,6 +121,7 @@ def main():
                 "encodedRustflagsSha256": hashlib.sha256(environment["CARGO_ENCODED_RUSTFLAGS"].encode()).hexdigest(),
                 "targetDirectorySha256": hashlib.sha256(str(target.resolve()).encode()).hexdigest(),
             }
+            verified_inventory(ROOT, source)
         for number, command in enumerate(MODES[args.mode], 1):
             cwd = ROOT / "apps/dashboard" if command[0] == "npm" else ROOT
             actual = command.copy()
@@ -151,11 +154,12 @@ def main():
             if exit_code or problem:
                 final_exit = exit_code if public_ci and 0 < exit_code < 256 else 1
                 raise RuntimeError(f"Command failed ({exit_code}); inspect {log}")
+        if args.mode in RELEASE_MODES:
+            result["embeddedAssets"] = verified_inventory(ROOT, source)
         result["result"] = "PASS"
         if args.mode == "build":
             binary = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release" / ("factory.exe" if os.name == "nt" else "factory")
             result["binary"] = {"path": str(binary.resolve()), "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "bytes": binary.stat().st_size, "profile": "release with LTO"}
-            result["embeddedAssets"] = [{"path": file.relative_to(ROOT / "apps/dashboard/dist").as_posix(), "sha256": hashlib.sha256(file.read_bytes()).hexdigest(), "bytes": file.stat().st_size} for file in sorted((ROOT / "apps/dashboard/dist").rglob("*")) if file.is_file()]
     except Exception as error:
         result["result"] = "FAIL"
         result["error"] = str(error)

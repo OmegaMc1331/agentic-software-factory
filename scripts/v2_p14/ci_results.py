@@ -12,6 +12,13 @@ from run import MODES, ROOT
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 RUST = re.compile(rb"(?m)^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 VITEST = re.compile(rb"(?m)^[ \t]*Tests[ \t]+(.+)$")
+TAP_HEADER = b"TAP version 13"
+TAP_COUNTERS = (b"tests", b"suites", b"pass", b"fail", b"cancelled", b"skipped", b"todo")
+TAP_RECORD = re.compile(rb"( *)(ok|not ok) ([0-9]{1,7}) - (.*)")
+TAP_PLAN = re.compile(rb"( *)1\.\.([0-9]{1,7})")
+TAP_DIRECTIVE = re.compile(rb" # (SKIP|TODO)(?:[ \t].*)?$")
+TAP_CANCELLED = {b"cancelledByParent", b"testAborted", b"testTimeoutFailure"}
+FRONTEND_CASES = 572
 PROBLEMS = {"TIMEOUT", "INTERRUPTED", "OUTPUT_LIMIT", "SCREENING_ERROR"}
 RESOURCE = re.compile(rb"ENOSPC|no space left on device|cannot allocate memory|out of memory|disk full|paging file is too small", re.I)
 COMPILE = re.compile(rb"could not compile|linking with .+ failed|error\[E\d{4}\]", re.I)
@@ -31,7 +38,104 @@ def classify(raw, default):
     return default
 
 
-def test_counts(command, raw, exit_code):
+def tap_records(lines):
+    """Reconcile the pinned Node reporter's plans, outcomes and suite records."""
+    numbers, plans = {}, set()
+    outcomes = dict.fromkeys(TAP_COUNTERS, 0)
+    suite_failed = False
+    records = iter(lines)
+    for line in records:
+        if plan := TAP_PLAN.fullmatch(line):
+            indent, size = plan.groups()
+            level, remainder = divmod(len(indent), 4)
+            if remainder or not level or level in plans or numbers.get(level, 0) != int(size):
+                raise PrivacyError("Invalid nested TAP plan")
+            plans.add(level)
+            continue
+        record = TAP_RECORD.fullmatch(line)
+        if not record:
+            if line.lstrip(b" ").startswith((b"Bail out!", b"TAP version ", b"1..", b"ok ", b"not ok ")) or any(
+                line.startswith(b"# " + field + b" ") for field in TAP_COUNTERS
+            ):
+                raise PrivacyError("Ambiguous TAP results")
+            continue
+        indent, status, number, name = record.groups()
+        level, remainder = divmod(len(indent), 4)
+        if (remainder or level in plans or int(number) != numbers.get(level, 0) + 1
+                or any(child > level + 1 for child in numbers)):
+            raise PrivacyError("Invalid TAP result sequence")
+        if numbers.pop(level + 1, 0) and level + 1 not in plans:
+            raise PrivacyError("Incomplete nested TAP records")
+        plans.discard(level + 1)
+        numbers[level] = int(number)
+
+        prefix = indent + b"  "
+        if next(records, None) != prefix + b"---":
+            raise PrivacyError("Missing TAP result diagnostics")
+        kinds, failures = [], []
+        for field in records:
+            if field == prefix + b"...":
+                break
+            if not field.startswith(prefix):
+                raise PrivacyError("Incomplete TAP result diagnostics")
+            if match := re.fullmatch(prefix + rb"type: '(test|suite)'", field):
+                kinds.append(match[1])
+            if match := re.fullmatch(prefix + rb"failureType: '([a-zA-Z]+)'", field):
+                failures.append(match[1])
+        else:
+            raise PrivacyError("Incomplete TAP result diagnostics")
+        if len(kinds) != 1 or len(failures) != (status == b"not ok"):
+            raise PrivacyError("Ambiguous TAP result diagnostics")
+
+        directive = TAP_DIRECTIVE.search(name)
+        if kinds[0] == b"suite":
+            outcomes[b"suites"] += 1
+            suite_failed |= status == b"not ok" and not directive
+        else:
+            if directive:
+                field = {b"SKIP": b"skipped", b"TODO": b"todo"}[directive[1]]
+            elif status == b"ok":
+                field = b"pass"
+            else:
+                field = b"cancelled" if failures and failures[0] in TAP_CANCELLED else b"fail"
+            outcomes[field] += 1
+            outcomes[b"tests"] += 1
+    if set(numbers) != {0} or plans:
+        raise PrivacyError("Incomplete TAP result sequence")
+    return numbers[0], outcomes, suite_failed
+
+
+def tap_counts(raw, exit_code):
+    lines = raw.splitlines()
+    if not raw.endswith(b"\n") or lines.count(TAP_HEADER) != 1:
+        raise PrivacyError("Missing or incomplete Node TAP report")
+    header = lines.index(TAP_HEADER)
+    while lines and not lines[-1]:
+        lines.pop()
+    aggregate = len(lines) - len(TAP_COUNTERS) - 2
+    if aggregate <= header:
+        raise PrivacyError("Missing Node TAP aggregate")
+    plan = re.fullmatch(rb"1\.\.([0-9]{1,7})", lines[aggregate])
+    if not plan or not re.fullmatch(rb"# duration_ms [0-9]+(?:\.[0-9]+)?", lines[-1]):
+        raise PrivacyError("Missing Node TAP plan or final duration")
+    totals = {}
+    for key, line in zip(TAP_COUNTERS, lines[aggregate + 1:-1], strict=True):
+        match = re.fullmatch(rb"# " + key + rb" ([0-9]{1,7})", line)
+        if not match:
+            raise PrivacyError("Malformed Node TAP aggregate")
+        totals[key] = count(int(match[1]))
+    top_level, observed, suite_failed = tap_records(lines[header + 1:aggregate])
+    if int(plan[1]) != top_level or totals != observed:
+        raise PrivacyError("Contradictory Node TAP aggregate")
+    failed = bool(totals[b"fail"] or totals[b"cancelled"] or suite_failed)
+    if failed != bool(exit_code):
+        raise PrivacyError("Inconsistent Node TAP process exit")
+    return {"tests": totals[b"tests"], "suites": totals[b"suites"], "passed": totals[b"pass"],
+            "failed": totals[b"fail"], "ignored": totals[b"skipped"],
+            "cancelled": totals[b"cancelled"], "todo": totals[b"todo"]}
+
+
+def test_counts(command, raw, exit_code, *, require_tap=False):
     raw = ANSI.sub(b"", raw)
     if command[:2] == ["cargo", "test"]:
         rows = RUST.findall(raw)
@@ -42,6 +146,9 @@ def test_counts(command, raw, exit_code):
         else:
             raise PrivacyError("Missing cargo test results")
     elif command == ["npm", "test"]:
+        if require_tap or TAP_HEADER in raw.splitlines():
+            return tap_counts(raw, exit_code)
+        # Retain the reader for legacy Vitest results outside the active gate.
         lines = VITEST.findall(raw)
         if not lines and exit_code:
             return {}
@@ -91,7 +198,7 @@ def mode_details(folder, mode, source, exit_code, kind, targets=None):
             else:
                 parsed = {}
         else:
-            parsed = test_counts(argv, raw, status)
+            parsed = test_counts(argv, raw, status, require_tap=mode == "frontend-tests")
         item = {"commandIndex": index + 1, "exit": status,
                 "seconds": count_duration(row["durationSeconds"]), **parsed, **diagnostic}
         contract_problem = None
@@ -103,6 +210,10 @@ def mode_details(folder, mode, source, exit_code, kind, targets=None):
         elif mode == "contracts" and not status:
             found = re.search(rb"(?m)^# tests (\d+)\b", ANSI.sub(b"", raw))
             item["tests"] = count(int(found[1])) if found else 0
+        elif mode == "frontend-tests" and not status and (
+            parsed["tests"] != FRONTEND_CASES or parsed["passed"] != FRONTEND_CASES
+        ):
+            contract_problem = "INCOMPLETE_EVIDENCE"
         if row.get("captureProblem") in PROBLEMS or status or parsed.get("failed") or contract_problem:
             problem = row.get("captureProblem") if row.get("captureProblem") in PROBLEMS else (
                 contract_problem or ("TEST_FAILURE" if parsed.get("failed") else classify(raw, kind))

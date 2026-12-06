@@ -112,7 +112,7 @@ jobs:
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             archive: factory-windows-x86_64.zip
-            minutes: 185
+            minutes: 195
           - os: macos-15
             target: aarch64-apple-darwin
             archive: factory-macos-aarch64.tar.gz

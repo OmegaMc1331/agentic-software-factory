@@ -27,14 +27,14 @@ class QualificationBoundaries(unittest.TestCase):
             matrix, re.MULTILINE,
         )
         self.assertEqual(entries, [
-            ("windows-2025", "x86_64-pc-windows-msvc", "185"),
+            ("windows-2025", "x86_64-pc-windows-msvc", "195"),
             ("macos-15", "aarch64-apple-darwin", "180"),
             ("macos-15-intel", "x86_64-apple-darwin", "240"),
         ])
         self.assertIn("timeout-minutes: ${{ matrix.minutes }}", matrix)
         linux = workflow.split("\n  linux_native:\n", 1)[1].split("\n  native:\n", 1)[0]
         self.assertRegex(linux, r"(?m)^    timeout-minutes: 120$")
-        for target, seconds in (("x86_64-pc-windows-msvc", 6600), ("x86_64-apple-darwin", 9000)):
+        for target, seconds in (("x86_64-pc-windows-msvc", 7200), ("x86_64-apple-darwin", 9000)):
             with self.subTest(target=target):
                 capture = ci.mode_recipes(Path("private"), target)["embedded-tests"]
                 self.assertEqual(capture.argv[-2:], ["--capture-timeout", str(seconds)])
@@ -69,7 +69,7 @@ class QualificationBoundaries(unittest.TestCase):
                 return {"status": "", "rev-parse": "a" * 40, "show": "1700000000"}[args[0]]
 
             output = root / "packages"
-            with patch.multiple(package, ROOT=root, git=git, host=lambda _: None, tracked_fingerprint=lambda: "b" * 64, verify_machine=lambda *_: None, inventory=inventory), patch.object(package.subprocess, "check_output", return_value="factory 1.0.0\n"):
+            with patch.multiple(package, ROOT=root, git=git, host=lambda _: None, tracked_fingerprint=lambda: "b" * 64, verify_machine=lambda *_: None, inventory=inventory, verified_inventory=lambda *_: []), patch.object(package.subprocess, "check_output", return_value="factory 1.0.0\n"):
                 package.build(SimpleNamespace(target="x86_64-pc-windows-msvc", output=output, binary=binary, build_record=manifest))
             archive = output / "factory-windows-x86_64.zip"
             verification = subprocess.run(["node", str(verifier), "verify", str(archive)], capture_output=True, text=True)

@@ -62,6 +62,12 @@ def is_link(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
+def directory(path):
+    info = path.lstat()
+    if is_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise PrivacyError("Unexpected publication directory type")
+
+
 def bounded_read(path, limit=MEMBER_LIMIT):
     info = path.lstat()
     if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:

@@ -5,7 +5,6 @@ import gzip
 import io
 import os
 from pathlib import Path
-import re
 import stat
 import struct
 import tarfile
@@ -14,17 +13,15 @@ import tomllib
 import zipfile
 
 import package
+from ci_assets import inspect_assets, require_manifest
 from ci_privacy import (
     JSON_LIMIT, MEMBER_LIMIT, OID, SHA256, TOTAL_LIMIT, PrivacyError,
-    bounded_read, digest, encode, is_link, parse, screen,
+    bounded_read, digest, directory, encode, is_link, parse, screen,
 )
 
 
 RECEIPT = "privacy-receipt.json"
 CHECKSUMS = "SHA256SUMS.txt"
-FONT = re.compile(r"assets/((?:inter|jetbrains-mono)-latin-wght-normal)-[a-zA-Z0-9_-]+\.woff2")
-WEB_ASSET = re.compile(r"assets/[a-zA-Z0-9_.-]+\.(?:js|css)")
-WEB_FILES = {"index.html", "projects.html", "workspace.html", "licenses/inter-OFL.txt", "licenses/jetbrains-mono-OFL.txt"}
 NESTED_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b", b"7z\xbc\xaf", b"Rar!", b"\xfd7zXZ", b"BZh", b"\x28\xb5\x2f\xfd")
 
 
@@ -44,12 +41,6 @@ def source_identity(root):
     if not OID.fullmatch(commit) or not OID.fullmatch(tree) or os.environ.get("GITHUB_SHA", commit) != commit:
         raise PrivacyError("Checkout identity differs from qualification source")
     return Source(commit, tree, epoch, version)
-
-
-def directory(path):
-    info = path.lstat()
-    if is_link(info) or not stat.S_ISDIR(info.st_mode):
-        raise PrivacyError("Unexpected publication directory type")
 
 
 def flat_files(path, names):
@@ -104,35 +95,7 @@ def tar_members(data, names):
     return entries
 
 
-def inspect_assets(root, expected):
-    dist = root / "apps/dashboard/dist"
-    directory(dist)
-    assets = []
-    for folder, directories, files in dist.walk(follow_symlinks=False):
-        for name in directories:
-            directory(folder / name)
-        for name in files:
-            file = folder / name
-            relative = file.relative_to(dist).as_posix()
-            data = bounded_read(file)
-            font = FONT.fullmatch(relative)
-            if font:
-                family = font[1].removesuffix("-latin-wght-normal")
-                origin = root / "apps/dashboard/node_modules/@fontsource-variable" / family / "files" / (font[1] + ".woff2")
-                if data[:4] != b"wOF2" or data != bounded_read(origin):
-                    raise PrivacyError("Unsupported embedded font")
-            elif relative in WEB_FILES or WEB_ASSET.fullmatch(relative):
-                screen(data)
-            else:
-                raise PrivacyError("Unexpected embedded asset type")
-            assets.append({"path": relative, "bytes": len(data), "sha256": digest(data)})
-    if not {"index.html", "projects.html", "workspace.html"} <= {item["path"] for item in assets}:
-        raise PrivacyError("Missing embedded entry points")
-    if sorted(assets, key=lambda item: item["path"]) != sorted(expected, key=lambda item: item["path"]):
-        raise PrivacyError("Embedded asset inventory mismatch")
-
-
-def inspect_distribution(data, target, source, root, scratch):
+def inspect_distribution(data, target, source, root, scratch, *, asset_reference=None):
     _, _, name, executable = package.TARGETS[target]
     launcher = package.launcher_name(target)
     original = {filename: root / "docs/v2/release" / filename for filename in package.DOCUMENTS}
@@ -166,6 +129,8 @@ def inspect_distribution(data, target, source, root, scratch):
             or set(manifest) != set(expected) | {"sourceFingerprint", "embeddedAssets"}
             or any(encode(manifest[key]) != encode(value) for key, value in expected.items())):
         raise PrivacyError("Package manifest identity mismatch")
+    if asset_reference is not None:
+        require_manifest(asset_reference, manifest["embeddedAssets"])
     inspect_assets(root, manifest["embeddedAssets"])
     bom = parse(entries["sbom.cdx.json"][0])
     review = parse(entries["license-review.json"][0])
@@ -219,14 +184,16 @@ def read_screened(publish, source, scope, seal=None):
     return files
 
 
-def stage_native(packages, smoke, publish, seal, target, source, root, scratch):
+def stage_native(packages, smoke, publish, seal, target, source, root, scratch, *, asset_reference):
     directory(packages)
     name = package.TARGETS[target][2]
     files = {name: bounded_read(packages / name),
              name + ".sha256": bounded_read(packages / (name + ".sha256"), 256)}
     if files[name + ".sha256"] != checksum(name, files[name]):
         raise PrivacyError("Native archive checksum mismatch")
-    binary, asset_count = inspect_distribution(files[name], target, source, root, scratch)
+    binary, asset_count = inspect_distribution(
+        files[name], target, source, root, scratch, asset_reference=asset_reference
+    )
     proof = parse(bounded_read(smoke, JSON_LIMIT))
     if (proof.get("result"), proof.get("sourceCommit"), proof.get("artifactSha256"),
             proof.get("binarySha256"), proof.get("verifiedEmbeddedAssets")) != (

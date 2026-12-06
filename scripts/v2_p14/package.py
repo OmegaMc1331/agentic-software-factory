@@ -13,6 +13,7 @@ import time
 import tomllib
 import zipfile
 
+from ci_assets import require_manifest, verified_inventory
 from dependencies import inventory
 from run import tracked_fingerprint
 
@@ -118,7 +119,7 @@ def unpack(archive, destination):
 
 def build(args):
     host(args.target)
-    source_paths = ["crates", "apps/dashboard", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".node-version", "scripts", ".github/workflows", "install.ps1", "install.sh", "docs/v2/release/INSTALLATION.md", "docs/v2/release/UPGRADE.md", "docs/v2/release/SECURITY.md", "docs/v2/release/KNOWN-ISSUES.md", "docs/v2/release/USER-GUIDE.md"]
+    source_paths = ["crates", "apps/dashboard", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".node-version", ".gitattributes", "scripts", ".github/workflows", "install.ps1", "install.sh", "docs/v2/release/INSTALLATION.md", "docs/v2/release/UPGRADE.md", "docs/v2/release/SECURITY.md", "docs/v2/release/KNOWN-ISSUES.md", "docs/v2/release/USER-GUIDE.md"]
     if git("status", "--porcelain", "--", *source_paths):
         raise ValueError("Freeze and commit candidate build inputs before packaging")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -128,8 +129,11 @@ def build(args):
         raise ValueError("Preserve prior candidate packages; select a new output directory")
     binary = args.binary or Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release" / executable
     build_record = json.loads(args.build_record.read_text(encoding="utf-8"))
-    if build_record.get("result") != "PASS" or not build_record.get("sourceUnchanged") or build_record["sourceCommit"] != git("rev-parse", "HEAD") or build_record["finalSourceFingerprint"] != tracked_fingerprint() or sha(binary) != build_record["binary"]["sha256"]:
+    source = git("rev-parse", "HEAD")
+    if build_record.get("result") != "PASS" or not build_record.get("sourceUnchanged") or build_record["sourceCommit"] != source or build_record["finalSourceFingerprint"] != tracked_fingerprint() or sha(binary) != build_record["binary"]["sha256"]:
         raise ValueError("Require a passing unchanged-source build record matching this exact binary and source")
+    embedded_assets = verified_inventory(ROOT, source)
+    require_manifest(embedded_assets, build_record.get("embeddedAssets"))
     verify_machine(binary.read_bytes(), args.target)
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     if subprocess.check_output([str(binary.resolve()), "--version"], text=True).strip() != f"factory {version}":
@@ -143,8 +147,9 @@ def build(args):
     launcher = ROOT / "scripts/v2_p14" / launcher_name(args.target)
     files[launcher.name] = (launcher.read_bytes(), 0o755)
     epoch = int(git("show", "-s", "--format=%ct", "HEAD"))
-    manifest = {"schemaVersion": 1, "version": version, "sourceCommit": git("rev-parse", "HEAD"), "sourceTree": git("rev-parse", "HEAD^{tree}"), "sourceFingerprint": build_record["sourceFingerprint"], "target": args.target, "buildProfile": "release with LTO", "sourceDateEpoch": epoch, "signing": "UNSIGNED", "notarization": "NOT QUALIFIED", "embeddedAssets": build_record["embeddedAssets"], "lockfiles": {file: sha(ROOT / file) for file in LOCKFILES}, "files": [{"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "mode": mode} for name, (data, mode) in sorted(files.items())]}
+    manifest = {"schemaVersion": 1, "version": version, "sourceCommit": source, "sourceTree": git("rev-parse", "HEAD^{tree}"), "sourceFingerprint": build_record["sourceFingerprint"], "target": args.target, "buildProfile": "release with LTO", "sourceDateEpoch": epoch, "signing": "UNSIGNED", "notarization": "NOT QUALIFIED", "embeddedAssets": embedded_assets, "lockfiles": {file: sha(ROOT / file) for file in LOCKFILES}, "files": [{"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "mode": mode} for name, (data, mode) in sorted(files.items())]}
     files["PACKAGE-MANIFEST.json"] = ((json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
+    require_manifest(embedded_assets, verified_inventory(ROOT, source))
     write_archive(archive, files, epoch)
     archive_sha256 = sha(archive)
     archive.with_name(archive.name + ".sha256").write_bytes(f"{archive_sha256}  {archive.name}\n".encode("ascii"))
