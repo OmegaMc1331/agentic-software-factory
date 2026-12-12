@@ -333,7 +333,7 @@ fn real_declaration() {}
     def test_intel_embedded_budget_is_bounded_and_target_local(self):
         intel = ci.mode_recipes(self.raw, ci.INTEL_MAC)["embedded-tests"]
         linux = ci.mode_recipes(self.raw, ci.LINUX)["embedded-tests"]
-        self.assertEqual((intel.argv[-2:], intel.timeout), (["--capture-timeout", "9000"], 9060))
+        self.assertEqual((intel.argv[-2:], intel.timeout), (["--capture-timeout", "14400"], 14460))
         self.assertEqual((linux.argv[-2:], linux.timeout), (["--capture-timeout", "6600"], 6660))
 
 

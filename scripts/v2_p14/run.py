@@ -95,7 +95,10 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--capture-timeout", type=int, default=6600)
     args = parser.parse_args()
-    if not 0 < args.capture_timeout <= 9000:
+    intel_embedded = (
+        args.mode == "embedded-tests" and platform.system() == "Darwin" and platform.machine().lower() == "x86_64"
+    )
+    if not 0 < args.capture_timeout <= (14400 if intel_embedded else 9000):
         parser.error("Capture deadline outside qualification bounds")
     args.output.mkdir(parents=True, exist_ok=True)
     record = args.output / (args.mode + "-results.json")

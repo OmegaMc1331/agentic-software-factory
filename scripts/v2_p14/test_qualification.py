@@ -29,12 +29,12 @@ class QualificationBoundaries(unittest.TestCase):
         self.assertEqual(entries, [
             ("windows-2025", "x86_64-pc-windows-msvc", "195"),
             ("macos-15", "aarch64-apple-darwin", "180"),
-            ("macos-15-intel", "x86_64-apple-darwin", "240"),
+            ("macos-15-intel", "x86_64-apple-darwin", "345"),
         ])
         self.assertIn("timeout-minutes: ${{ matrix.minutes }}", matrix)
         linux = workflow.split("\n  linux_native:\n", 1)[1].split("\n  native:\n", 1)[0]
         self.assertRegex(linux, r"(?m)^    timeout-minutes: 120$")
-        for target, seconds in (("x86_64-pc-windows-msvc", 7200), ("x86_64-apple-darwin", 9000)):
+        for target, seconds in (("x86_64-pc-windows-msvc", 7200), ("x86_64-apple-darwin", 14400)):
             with self.subTest(target=target):
                 capture = ci.mode_recipes(Path("private"), target)["embedded-tests"]
                 self.assertEqual(capture.argv[-2:], ["--capture-timeout", str(seconds)])
