@@ -19,7 +19,9 @@ from ci_capture import MAX_LOG, capture
 import ci_diagnostic_binary as diagnostic_binary
 from ci_privacy import JSON_LIMIT, PrivacyError, bounded_read, is_link, parse
 from ci_python import checkout_contracts, contract_details, contract_selector
-from ci_results import ANSI, browser_details, classify, count, mode_details, smoke_details
+from ci_results import (
+    ANSI, INTEL_EMBEDDED_SECONDS, SUPERVISOR_ALLOWANCE, browser_details, classify, count, mode_details, smoke_details,
+)
 from ci_resources import sample
 from ci_rust import CargoDiagnostics, checkout_inventory
 import package
@@ -35,7 +37,7 @@ NPM_AUDIT_SCOPES = {"npm-audit": "full", "npm-audit-production": "production"}
 LINUX = "x86_64-unknown-linux-gnu"
 WINDOWS = "x86_64-pc-windows-msvc"
 INTEL_MAC = "x86_64-apple-darwin"
-EMBEDDED_CAPTURE_SECONDS = {WINDOWS: 7200, INTEL_MAC: 14400}
+EMBEDDED_CAPTURE_SECONDS = {WINDOWS: 7200, INTEL_MAC: INTEL_EMBEDDED_SECONDS}
 FIREFOX_DIAGNOSTICS = {"d8-firefox": "full", "d9-firefox": "full", "d9-firefox-keyboard": "keyboard"}
 RUST_MODES = {"rust", "normal", "d8-memory", "d8-pty", "d9-memory"} | RELEASE_MODES
 MODES = {
@@ -82,7 +84,7 @@ def mode_recipes(private, target):
         if name == "embedded-tests":
             seconds = EMBEDDED_CAPTURE_SECONDS.get(target, seconds)
         argv = python("run", name, "--output", private, "--capture-timeout", seconds)
-        result[name] = Run(argv, kind, seconds + 60 if name in RUST_MODES else seconds)
+        result[name] = Run(argv, kind, seconds + SUPERVISOR_ALLOWANCE if name in RUST_MODES else seconds)
     return result
 
 
@@ -118,9 +120,10 @@ def recipes(private, target, source):
     }
 
 
-def project(step, raw, private, source, status, default, targets=None):
+def project(step, raw, private, source, status, default, targets=None, *, intel_embedded=False):
     if step in MODES:
-        details, problem = mode_details(private, step, source, status, default, targets)
+        details, problem = mode_details(private, step, source, status, default, targets,
+                                        intel_embedded=intel_embedded)
         if step == "frontend" and not status and not problem:
             details["embeddedAssets"] = len(assets.verified_inventory(ROOT, source))
         return details, problem
@@ -185,7 +188,21 @@ def mode_progress(step, private, targets):
     return {"phase": "preparing"}
 
 
-def execute(step, recipe, private, source, environment, limit=MAX_LOG):
+def intel_embedded_recipe(step, target, recipe, private):
+    """Bind the longer receipt window to the actual native invocation."""
+    if step != "embedded-tests":
+        return False
+    if target not in package.TARGETS or package.TARGETS[target][:2] != (platform.system(), platform.machine()):
+        raise PrivacyError("Invalid embedded host")
+    if target != INTEL_MAC:
+        return False
+    expected = python("run", step, "--output", private, "--capture-timeout", INTEL_EMBEDDED_SECONDS)
+    if recipe != Run(expected, "TEST_FAILURE", INTEL_EMBEDDED_SECONDS + SUPERVISOR_ALLOWANCE):
+        raise PrivacyError("Invalid Intel embedded recipe")
+    return True
+
+
+def execute(step, recipe, private, source, environment, limit=MAX_LOG, *, target=None):
     log = private / (step + "-outer.log")
     targets = diagnostic_targets(step, private, environment) if step in RUST_MODES else None
     show_progress = targets is not None or step == "contracts"
@@ -208,7 +225,11 @@ def execute(step, recipe, private, source, environment, limit=MAX_LOG):
     if not problem:
         try:
             raw = bounded_read(log, MAX_LOG)
-            details, report_problem = project(step, raw, private, source, captured.exit, recipe.category, targets)
+            intel = intel_embedded_recipe(step, target, recipe, private)
+            if intel and not captured.exit and not 0 <= captured.seconds <= recipe.timeout:
+                raise PrivacyError("Invalid Intel supervisor duration")
+            details, report_problem = project(step, raw, private, source, captured.exit, recipe.category, targets,
+                                              intel_embedded=intel)
             problem = report_problem or (classify(raw, recipe.category) if captured.exit else None)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             # Preserve the command exit even if its evidence is missing or
@@ -336,7 +357,7 @@ def run(args, source):
         if step == "browser":
             env.update(ASF_P13_BINARY=str(private / "browser-package/factory"),
                        ASF_P13_OUTPUT=str(private / "browser"), ASF_BROWSER_ENGINE=args.engine, ASF_P13_JOURNEY="full")
-        return execute(step, recipes(private, target, source.commit)[step], private, source.commit, env)
+        return execute(step, recipes(private, target, source.commit)[step], private, source.commit, env, target=target)
     return {"exit": 0, "classification": "PASS"}
 
 

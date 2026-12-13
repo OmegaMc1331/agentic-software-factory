@@ -1,6 +1,7 @@
 """Contracts for the public projection of Rust qualification diagnostics."""
 
 import contextlib
+from dataclasses import replace
 import io
 import json
 import os
@@ -8,15 +9,17 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import ci
 import ci_resources
 import run as qualifier
+from ci_capture import Captured
 from ci_privacy import PrivacyError, digest
 from ci_python import contract_details, contract_selector
-from ci_results import keyboard_projection, KEYBOARD_CASE, mode_details
+from ci_results import count_duration, keyboard_projection, KEYBOARD_CASE, mode_details
 from ci_rust import (
     CargoDiagnostics, ISOLATION_TEST, POWERSHELL_TEST, PTY_TEST, SETTINGS_TEST, Target, absolute,
     declared_tests, target_key, unit_tests,
@@ -335,6 +338,140 @@ fn real_declaration() {}
         linux = ci.mode_recipes(self.raw, ci.LINUX)["embedded-tests"]
         self.assertEqual((intel.argv[-2:], intel.timeout), (["--capture-timeout", "14400"], 14460))
         self.assertEqual((linux.argv[-2:], linux.timeout), (["--capture-timeout", "6600"], 6660))
+
+
+class EmbeddedReceiptContracts(unittest.TestCase):
+    """Synthetic Cargo output and elapsed time, real receipt projection and CI verdict."""
+
+    @staticmethod
+    def cargo(cases=179, failed=0):
+        build = compiled().replace(b"2m 10.50s", b"165m 9s")
+        tests = b"".join(f"test synthetic_{i} ... ok\n".encode() for i in range(cases - failed))
+        if failed:
+            tests += f"test {SAFE_TEST} ... FAILED\nfailures:\n::warning::{API_KEY}\n".encode()
+        return build + start(cases) + tests + summary(cases - failed, failed, 0).replace(b"2.75s", b"216.330s")
+
+    def simulate(self, seconds, *, target=ci.INTEL_MAC, host=None, step="embedded-tests",
+                 raw=None, child=0, driver=0, problem=None, command=None, receipt=None, outer=14405.0):
+        raw = self.cargo() if raw is None else raw
+        host = host or ci.package.TARGETS[target][:2]
+        row = {"argv": MODES[step][0], "sha256": digest(raw), "durationSeconds": seconds,
+               "exit": child, "captureProblem": problem, **(command or {})}
+        record = {"schemaVersion": 1, "sourceCommit": SOURCE.commit, "testId": step, "sourceUnchanged": True,
+                  "result": "FAIL" if driver else "PASS", "commands": [row], **(receipt or {})}
+
+        def synthetic_driver(argv, log, **options):
+            self.assertEqual(argv[2:4], ["scripts/v2_p14/run.py", step])
+            self.assertEqual(options["timeout"], int(argv[-1]) + 60)
+            log.write_bytes(PRIVATE_UNIX.encode())
+            (log.parent / f"{step}-1.log").write_bytes(raw)
+            (log.parent / f"{step}-results.json").write_text(json.dumps(record), encoding="utf-8")
+            return Captured(driver, outer)
+
+        out = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.dict(os.environ, {"RUNNER_TEMP": work}),
+            patch.object(ci.platform, "system", return_value=host[0]),
+            patch.object(ci.platform, "machine", return_value=host[1]),
+            patch.object(ci, "diagnostic_targets", return_value={KEY: SUITE}),
+            patch.object(ci, "capture", side_effect=synthetic_driver),
+            contextlib.redirect_stdout(out),
+        ):
+            result = ci.run(SimpleNamespace(step=step, target=target), SOURCE)
+            ci.publish_result(step, SOURCE.commit, result)
+        for marker in (API_KEY, PRIVATE_WIN, PRIVATE_UNIX, "::warning::", work):
+            self.assertNotIn(marker, out.getvalue())
+        published = json.loads(out.getvalue())
+        self.assertEqual(published["exit"], driver)
+        self.assertEqual((published["source"], published["step"]), (SOURCE.commit, step))
+        self.assertEqual(ci.result_exit(published), (driver or int(published["classification"] != "PASS")))
+        return published
+
+    def test_synthetic_intel_success_and_exact_boundaries(self):
+        self.assertEqual(count_duration(10000), 10000)
+        with self.assertRaises(PrivacyError):
+            count_duration(10000.001)
+        self.assertEqual(self.simulate(14400, outer=14460)["classification"], "PASS")
+        self.assertEqual(self.simulate(14400, outer=14460.001)["classification"], "SCREENING_ERROR")
+        for seconds in (10000.001, 10125.330, 10132.052, 14399.999, 14400):
+            with self.subTest(seconds=seconds):
+                result = self.simulate(seconds)
+                self.assertEqual((result["classification"], ci.result_exit(result)), ("PASS", 0))
+                row, = result["commands"]
+                self.assertEqual((row["exit"], row["seconds"], row["tests"], row["passed"],
+                                  row["failed"], row["ignored"]), (0, seconds, 179, 179, 0, 0))
+                self.assertEqual((row["cargoBuildSeconds"], row["completedTestSeconds"]), (9909, 216.33))
+
+    def test_malformed_and_over_budget_durations_never_pass(self):
+        for value in (-1, -0.0001, False, True, None, "1", [], {}, float("nan"), float("inf"),
+                      float("-inf"), 14400.0001, 14400.001, 14460, 10**80):
+            with self.subTest(value=value):
+                with self.assertRaises(PrivacyError):
+                    count_duration(value, intel_embedded=True)
+                self.assertEqual(self.simulate(value)["classification"], "SCREENING_ERROR")
+
+    def test_receipt_fields_cannot_enable_intel_duration(self):
+        claim = {"target": ci.INTEL_MAC, "timeout": 14460, "captureTimeout": 14400,
+                 "environment": {"platform": "Darwin", "architecture": "x86_64"}}
+        for target in ci.package.TARGETS:
+            with self.subTest(target=target):
+                short = self.cargo().replace(b"165m 9s", b"2m 10s")
+                self.assertEqual(self.simulate(500, target=target, raw=short, outer=502)["classification"], "PASS")
+                if target != ci.INTEL_MAC:
+                    result = self.simulate(10132.052, target=target, command=claim, receipt=claim)
+                    self.assertEqual(result["classification"], "SCREENING_ERROR")
+        for options in ({"host": ("Darwin", "arm64")}, {"host": ("Linux", "x86_64")},
+                        {"host": ("Darwin", "x86_64"), "target": ci.LINUX}, {"step": "normal"}):
+            with self.subTest(options=options):
+                result = self.simulate(10132.052, receipt=claim, **options)
+                self.assertEqual(result["classification"], "SCREENING_ERROR")
+
+    def test_recipe_substitution_cannot_grant_a_larger_window(self):
+        private = Path("private")
+        step = "embedded-tests"
+        recipe = ci.mode_recipes(private, ci.INTEL_MAC)[step]
+        with patch.object(ci.platform, "system", return_value="Darwin"), patch.object(
+            ci.platform, "machine", return_value="x86_64"
+        ):
+            for replacement in (replace(recipe, timeout=14461), replace(recipe, timeout=14459),
+                                replace(recipe, argv=recipe.argv[:-1] + ["14399"]),
+                                replace(recipe, argv=recipe.argv + ["--capture-timeout", "14400"])):
+                with self.assertRaises(PrivacyError):
+                    ci.intel_embedded_recipe(step, ci.INTEL_MAC, replacement, private)
+
+    def test_failed_capture_cleanup_preserves_zero_child_exit(self):
+        for problem in ("TIMEOUT", "INTERRUPTED", "OUTPUT_LIMIT"):
+            with self.subTest(problem=problem):
+                options = dict(problem=problem, driver=1, raw=compiled() + start(179), outer=14460)
+                for seconds in (14400.001, 14460):
+                    failed = self.simulate(seconds, **options)
+                    self.assertEqual(failed["classification"], problem)
+                    row, = failed["commands"]
+                    self.assertEqual((row["failureCategory"], row["exit"], row["seconds"]), (problem, 0, seconds))
+                self.assertEqual(self.simulate(14460.001, **options)["classification"], "SCREENING_ERROR")
+                self.assertEqual(self.simulate(14400.001, problem=problem)["classification"], "SCREENING_ERROR")
+                self.assertEqual(self.simulate(10132.052, problem=problem)["classification"], "SCREENING_ERROR")
+        self.assertEqual(self.simulate(14401, driver=1, child=101)["classification"], "SCREENING_ERROR")
+
+    def test_valid_duration_cannot_rescue_missing_or_contradictory_evidence(self):
+        raw = self.cargo()
+        for options in (
+            {"raw": raw.replace(b'"success": true', b'"success": false')},
+            {"raw": raw[:raw.index(b"test result:")]}, {"raw": raw + start(1)},
+            {"raw": self.cargo(failed=1)}, {"child": 101}, {"problem": "unrecognized"},
+            {"receipt": {"sourceCommit": "0" * 40}}, {"receipt": {"testId": "normal"}},
+            {"receipt": {"sourceUnchanged": False}}, {"receipt": {"commands": []}},
+            {"receipt": {"result": "FAIL"}}, {"command": {"argv": ["cargo", "test"]}},
+            {"command": {"sha256": "0" * 64}}, {"command": {"exit": False}},
+        ):
+            with self.subTest(field=next(iter(options))):
+                self.assertEqual(self.simulate(10132.052, **options)["classification"], "SCREENING_ERROR")
+        short = self.simulate(10132.052, raw=self.cargo(178))
+        self.assertEqual(short["classification"], "INCOMPLETE_EVIDENCE")
+        for raw in (self.cargo(failed=1), self.cargo()):
+            result = self.simulate(10132.052, raw=raw, child=101, driver=101)
+            self.assertEqual((result["classification"], result["commands"][0]["exit"]), ("TEST_FAILURE", 101))
 
 
 class ReleaseBuildContracts(unittest.TestCase):

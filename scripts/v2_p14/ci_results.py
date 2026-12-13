@@ -19,6 +19,9 @@ TAP_PLAN = re.compile(rb"( *)1\.\.([0-9]{1,7})")
 TAP_DIRECTIVE = re.compile(rb" # (SKIP|TODO)(?:[ \t].*)?$")
 TAP_CANCELLED = {b"cancelledByParent", b"testAborted", b"testTimeoutFailure"}
 FRONTEND_CASES = 572
+EMBEDDED_CASES = 179
+INTEL_EMBEDDED_SECONDS = 14_400
+SUPERVISOR_ALLOWANCE = 60
 PROBLEMS = {"TIMEOUT", "INTERRUPTED", "OUTPUT_LIMIT", "SCREENING_ERROR"}
 RESOURCE = re.compile(rb"ENOSPC|no space left on device|cannot allocate memory|out of memory|disk full|paging file is too small", re.I)
 COMPILE = re.compile(rb"could not compile|linking with .+ failed|error\[E\d{4}\]", re.I)
@@ -167,10 +170,11 @@ def test_counts(command, raw, exit_code, *, require_tap=False):
     return dict(zip(("passed", "failed", "ignored"), totals)) | {"tests": sum(totals)}
 
 
-def mode_details(folder, mode, source, exit_code, kind, targets=None):
+def mode_details(folder, mode, source, exit_code, kind, targets=None, *, intel_embedded=False):
     record = parse(bounded_read(folder / f"{mode}-results.json", JSON_LIMIT))
     rows = record["commands"]
     commands = MODES[mode]
+    embedded = mode == "embedded-tests"
     if (record["sourceCommit"] != source or record["testId"] != mode or type(rows) is not list
             or len(rows) > len(commands)
             or (not exit_code and (record["result"] != "PASS" or record.get("sourceUnchanged") is not True
@@ -184,23 +188,31 @@ def mode_details(folder, mode, source, exit_code, kind, targets=None):
         status = row["exit"]
         if row["argv"] != argv or row["sha256"] != digest(raw) or type(status) is not int:
             raise PrivacyError("Invalid private command record")
+        capture_problem = row.get("captureProblem")
+        if embedded and (targets is None or "captureProblem" not in row
+                         or (capture_problem is not None and capture_problem not in PROBLEMS)):
+            raise PrivacyError("Invalid embedded capture")
+        # A stopped capture can have a zero child exit. Only a failed driver
+        # may report partial diagnostics or time spent cleaning up that child.
+        stopped = bool(embedded and exit_code and record["result"] == "FAIL"
+                       and capture_problem in {"TIMEOUT", "INTERRUPTED", "OUTPUT_LIMIT"})
         diagnostic = {}
         if targets is not None:
-            cargo = CargoDiagnostics(ROOT, targets, argv).accept(raw, partial=bool(row.get("captureProblem")))
+            cargo = CargoDiagnostics(ROOT, targets, argv).accept(raw, partial=bool(capture_problem))
             diagnostic = cargo.fields()
             if "--no-run" in argv and not status and not cargo.build_complete:
                 raise PrivacyError("Missing successful Cargo compile receipt")
             if argv[:2] == ["cargo", "test"] and "--no-run" not in argv:
-                if not status and (not cargo.completed_suites or cargo.expected is not None
-                                   or cargo.totals["failed"] or cargo.launch_observed):
+                if not status and not stopped and (not cargo.completed_suites or cargo.expected is not None
+                                                   or cargo.totals["failed"] or cargo.launch_observed):
                     raise PrivacyError("Incomplete cargo test execution")
                 parsed = {**cargo.totals, "tests": sum(cargo.totals.values())} if cargo.completed_suites else {}
             else:
                 parsed = {}
         else:
             parsed = test_counts(argv, raw, status, require_tap=mode == "frontend-tests")
-        item = {"commandIndex": index + 1, "exit": status,
-                "seconds": count_duration(row["durationSeconds"]), **parsed, **diagnostic}
+        seconds = count_duration(row["durationSeconds"], intel_embedded=embedded and intel_embedded, cleanup=stopped)
+        item = {"commandIndex": index + 1, "exit": status, "seconds": seconds, **parsed, **diagnostic}
         contract_problem = None
         selector = contract_selector(argv) if mode == "contracts" else None
         if selector:
@@ -210,12 +222,16 @@ def mode_details(folder, mode, source, exit_code, kind, targets=None):
         elif mode == "contracts" and not status:
             found = re.search(rb"(?m)^# tests (\d+)\b", ANSI.sub(b"", raw))
             item["tests"] = count(int(found[1])) if found else 0
+        elif embedded and not status and not stopped and (
+            parsed["tests"] != EMBEDDED_CASES or parsed["passed"] != EMBEDDED_CASES
+        ):
+            contract_problem = "INCOMPLETE_EVIDENCE"
         elif mode == "frontend-tests" and not status and (
             parsed["tests"] != FRONTEND_CASES or parsed["passed"] != FRONTEND_CASES
         ):
             contract_problem = "INCOMPLETE_EVIDENCE"
-        if row.get("captureProblem") in PROBLEMS or status or parsed.get("failed") or contract_problem:
-            problem = row.get("captureProblem") if row.get("captureProblem") in PROBLEMS else (
+        if capture_problem in PROBLEMS or status or parsed.get("failed") or contract_problem:
+            problem = capture_problem if capture_problem in PROBLEMS else (
                 contract_problem or ("TEST_FAILURE" if parsed.get("failed") else classify(raw, kind))
             )
             item["failureCategory"] = problem
@@ -225,8 +241,11 @@ def mode_details(folder, mode, source, exit_code, kind, targets=None):
     return {"commands": details}, problem
 
 
-def count_duration(value):
-    if type(value) not in {int, float} or not 0 <= value <= 10_000:
+def count_duration(value, *, intel_embedded=False, cleanup=False):
+    limit = 10_000
+    if intel_embedded is True:
+        limit = INTEL_EMBEDDED_SECONDS + (SUPERVISOR_ALLOWANCE if cleanup is True else 0)
+    if type(value) not in {int, float} or not 0 <= value <= limit:
         raise PrivacyError("Invalid command duration")
     return round(value, 3)
 
