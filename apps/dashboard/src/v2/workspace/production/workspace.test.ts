@@ -411,3 +411,175 @@ describe("project-keyed request ownership", () => {
     cache.dispose();
   });
 });
+
+describe("presentation hydration", () => {
+  function restored() {
+    const doc = document(),
+      session = doc.sessions[0],
+      note = session.views[0];
+    const other = createView(session, "home");
+    session.views.push(other);
+    session.activeViewId = note.id;
+    const views = [note.id, other.id];
+    const panels = Object.fromEntries(
+      session.views.map(({ id, title }) => [id, { id, title, contentComponent: "workspace" }])
+    );
+    const grid = {
+      width: 1000,
+      height: 800,
+      orientation: "HORIZONTAL",
+      root: { type: "leaf", data: { id: "group", views, activeView: note.id } },
+    };
+    const layout = { activeGroup: "group", grid, panels };
+    expect(validLayout(layout, session.views)).toBe(true);
+    session.layout = JSON.parse(JSON.stringify(layout));
+    doc.openProjects.push(b);
+    doc.sessions.push(createSession(b));
+    localStorage.setItem(LAST_WORKSPACE, doc.id);
+    const dock = {
+      fromJSON: vi.fn(),
+      getPanel: () => ({ api: { setActive: vi.fn() } }),
+      activePanel: { id: note.id },
+      toJSON: () => ({
+        panels,
+        grid: { ...grid, root: { data: grid.root.data, type: "leaf" } },
+        activeGroup: "group",
+        floatingGroups: undefined,
+      }),
+    };
+    return { doc, session, note, dock, views };
+  }
+  it("hydrates independently ordered JSON in two clients and reattaches without saving", async () => {
+    vi.useFakeTimers();
+    const { doc, session, dock, note } = restored();
+    const api = vi.fn().mockResolvedValue({ document: doc, revision: 7 });
+    for (let i = 0; i < 2; i++) {
+      const model = new WorkspaceModel(api as typeof request);
+      await model.load();
+      const original = model.state.document;
+      for (let n = 0; n < 4; n++) {
+        const adapter = new DockSession(model, session.id);
+        adapter.attach(dock as never);
+        adapter.capture();
+        model.updateView(session.id, note.id, { draft: "retained note", page: undefined });
+      }
+      await vi.advanceTimersByTimeAsync(1250);
+      expect(model.state.document).toBe(original);
+      expect(model.state.revision).toBe(7);
+      expect(model.state.pending).toBe(false);
+      expect(sessionStorage.getItem(RECOVERY_WORKSPACE)).toBeNull();
+      model.dispose();
+    }
+    expect(dock.fromJSON).toHaveBeenCalledTimes(8);
+    expect(api).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a restored file snapshot but persists a dirty transition without changing another session", async () => {
+    vi.useFakeTimers();
+    const doc = document(),
+      session = doc.sessions[0],
+      file = { project_id: a, root_id: `r_${"c".repeat(32)}`, path: "src/main.rs" },
+      id = `d_${"e".repeat(32)}`;
+    const view = createView(session, "editor", { file, documentId: id, title: "main.rs" });
+    view.state.dirty = false;
+    session.views = [view];
+    doc.sessions.push(createSession(b));
+    doc.openProjects.push(b);
+    localStorage.setItem(LAST_WORKSPACE, doc.id);
+    const api = vi
+      .fn()
+      .mockResolvedValueOnce({ document: doc, revision: 6 })
+      .mockResolvedValueOnce({ revision: 7 });
+    const model = new WorkspaceModel(api as typeof request);
+    await model.load();
+    const changed = (dirty: boolean) =>
+      (model as unknown as { documentChanged(document: EditorDocument): void }).documentChanged({
+        id,
+        file: { ...file },
+        dirty,
+        rootLabel: "Repository",
+      } as EditorDocument);
+    const other = model.state.document.sessions[1];
+    changed(false);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(model.state.pending).toBe(false);
+    changed(true);
+    await vi.advanceTimersByTimeAsync(350);
+    expect(api).toHaveBeenCalledTimes(2);
+    expect(model.session!.views[0].state.dirty).toBe(true);
+    expect(model.state.document.sessions[1]).toEqual(other);
+    expect(model.state.revision).toBe(7);
+    model.dispose();
+  });
+  it("persists a reordered tab list and real draft edit, retries, and restores the acknowledged revision", async () => {
+    vi.useFakeTimers();
+    const { doc, session, dock, note, views } = restored();
+    let saved = { document: doc, revision: 7 };
+    const api = vi.fn().mockImplementation(async (_path: string, init?: RequestInit) => {
+      if (!init) return saved;
+      const body = JSON.parse(String(init.body));
+      expect(body.base_revision).toBe(7);
+      if (api.mock.calls.length === 2) throw new Error("offline");
+      saved = { document: body.document, revision: 8 };
+      return saved;
+    });
+    const model = new WorkspaceModel(api as typeof request);
+    await model.load();
+    const other = model.state.document.sessions[1];
+    const adapter = new DockSession(model, session.id);
+    adapter.attach(dock as never);
+    views.reverse();
+    adapter.capture();
+    expect(model.state.pending).toBe(true);
+    model.updateView(session.id, note.id, { draft: "new content" });
+    expect(model.state.document.sessions[1]).toBe(other);
+    await vi.advanceTimersByTimeAsync(350);
+    expect(model.state.issue).toBe("offline");
+    expect(model.state.pending).toBe(true);
+    model.retrySave();
+    await model.save();
+    expect(model.state.revision).toBe(8);
+    expect(sessionStorage.getItem(RECOVERY_WORKSPACE)).toBeNull();
+    model.dispose();
+    const next = new WorkspaceModel(api as typeof request);
+    await next.load();
+    expect(next.session!.views[0].state.draft).toBe("new content");
+    expect(next.session!.layout!.grid.root.data).toMatchObject({
+      views: [session.views[1].id, note.id],
+    });
+    expect(next.state.revision).toBe(8);
+    expect(api).toHaveBeenCalledTimes(4);
+    next.dispose();
+  });
+  it("refuses a stale draft after an independent edit and reloads only on request", async () => {
+    const { doc, note, session } = restored();
+    let saved = { revision: 3, document: doc };
+    const api = vi.fn().mockImplementation(async (_path: string, init?: RequestInit) => {
+      if (!init) return saved;
+      const body = JSON.parse(String(init.body));
+      if (body.base_revision !== saved.revision)
+        throw new FactoryApiError("stale", "http", { status: 409 });
+      saved = { document: body.document, revision: saved.revision + 1 };
+      return saved;
+    });
+    const first = new WorkspaceModel(api as typeof request),
+      second = new WorkspaceModel(api as typeof request);
+    await Promise.all([first.load(), second.load()]);
+    first.updateView(session.id, note.id, { draft: "accepted" });
+    await first.save();
+    second.updateView(session.id, note.id, { draft: "local only" });
+    await second.save();
+    second.retrySave();
+    expect(second.state.conflict).toBe(true);
+    expect(second.session!.views[0].state.draft).toBe("local only");
+    expect(sessionStorage.getItem(RECOVERY_WORKSPACE)).toContain("local only");
+    expect(api).toHaveBeenCalledTimes(4);
+    await second.reloadSaved();
+    expect(second.state.conflict).toBe(false);
+    expect(second.state.revision).toBe(4);
+    expect(second.session!.views[0].state.draft).toBe("accepted");
+    first.dispose();
+    second.dispose();
+  });
+});

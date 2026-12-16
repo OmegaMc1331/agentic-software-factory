@@ -35,6 +35,27 @@ export interface ShellState {
   conflict: boolean;
   confirmClose: string | null;
 }
+
+// The server can reorder object keys, and optional properties disappear on the wire.
+// Keep array order significant (tabs and split children) and skip unchanged subtrees.
+function samePresentation(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b))
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((value, i) => samePresentation(value, b[i]))
+    );
+  const left = a as Record<string, unknown>,
+    right = b as Record<string, unknown>;
+  return (
+    Object.keys(left).every((key) => samePresentation(left[key], right[key])) &&
+    Object.keys(right).every((key) => right[key] === undefined || Object.hasOwn(left, key))
+  );
+}
+
 export class WorkspaceModel {
   defaultPreset: Preset = "Focus";
   navigateResource?: (target: {
@@ -182,8 +203,10 @@ export class WorkspaceModel {
     }
   }
   updateDocument(update: (document: WorkspaceDocument) => WorkspaceDocument) {
+    const document = update(this.state.document);
+    if (samePresentation(document, this.state.document)) return;
     this.generation++;
-    this.publish({ document: update(this.state.document), pending: true });
+    this.publish({ document, pending: true });
     this.recovery();
     clearTimeout(this.timer);
     if (!this.state.conflict) this.timer = setTimeout(() => void this.save(), 350);
@@ -191,9 +214,11 @@ export class WorkspaceModel {
   updateSession(id: string, update: (session: WorkspaceSession) => WorkspaceSession) {
     this.updateDocument((doc) => ({
       ...doc,
-      sessions: doc.sessions.map((s) =>
-        s.id === id ? { ...update(s), updatedAt: new Date().toISOString() } : s
-      ),
+      sessions: doc.sessions.map((s) => {
+        if (s.id !== id) return s;
+        const next = update(s);
+        return samePresentation(s, next) ? s : { ...next, updatedAt: new Date().toISOString() };
+      }),
     }));
   }
   updateView(sessionId: string, id: string, patch: Partial<ViewState>) {
@@ -669,11 +694,6 @@ export class DockSession {
       activeViewId = this.api.activePanel?.id ?? null;
     for (const panel of Object.values(layout.panels))
       panel.title = this.session.views.find((view) => view.id === panel.id)?.title ?? "View";
-    if (
-      JSON.stringify(layout) === JSON.stringify(this.session.layout) &&
-      activeViewId === this.session.activeViewId
-    )
-      return;
     this.model.updateSession(this.sessionId, (s) => ({ ...s, layout, activeViewId }));
   }
   requestClose(id = this.api?.activePanel?.id) {
