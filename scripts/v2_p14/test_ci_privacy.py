@@ -404,7 +404,7 @@ class PrivacyContracts(unittest.TestCase):
     def test_node_tap_inventory_is_projected_without_nested_names(self):
         run = self.node_tap(f"""
           describe('suite', () => {{
-            for (let i = 0; i < 579; i++) test('simple ' + i, () => {{}});
+            for (let i = 0; i < 580; i++) test('simple ' + i, () => {{}});
             test({json.dumps(PRIVATE_WIN)}, () => console.log('# tests 999'));
           }});
         """)
@@ -412,8 +412,8 @@ class PrivacyContracts(unittest.TestCase):
         receipt, outward = self.frontend_receipt(run.stdout, run.returncode)
         self.assertEqual(receipt["classification"], "PASS")
         self.assertEqual(receipt["source"], SOURCE.commit)
-        self.assertEqual(receipt["commands"], [{"commandIndex": 1, "exit": 0, "seconds": 0.1, "tests": 580,
-                                               "suites": 1, "passed": 580, "failed": 0, "ignored": 0,
+        self.assertEqual(receipt["commands"], [{"commandIndex": 1, "exit": 0, "seconds": 0.1, "tests": 581,
+                                               "suites": 1, "passed": 581, "failed": 0, "ignored": 0,
                                                "cancelled": 0, "todo": 0}])
         self.assertNotIn("fixture-private-person", outward)
         self.assertNotIn("999", outward)

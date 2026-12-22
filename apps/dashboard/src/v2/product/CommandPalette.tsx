@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Dialog } from "../design-system/primitives/Overlays";
 import { Input } from "../design-system/primitives/Controls";
@@ -25,8 +25,12 @@ export function CommandPalette({
     [commands, query]
   );
   const index = Math.min(selected, Math.max(0, matches.length - 1));
+  useLayoutEffect(() => {
+    // Set the native hint before Dialog calls showModal. React's autoFocus runs while hidden.
+    if (open && search.current) search.current.autofocus = true;
+  }, [open]);
   useEffect(() => {
-    if (!open) return;
+    if (!open || document.activeElement === search.current) return;
     const frame = requestAnimationFrame(() => search.current?.focus());
     return () => cancelAnimationFrame(frame);
   }, [open]);

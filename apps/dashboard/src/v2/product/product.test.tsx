@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -76,6 +77,29 @@ describe("command palette keyboard entry", () => {
     fireEvent.keyDown(search, { key: "Enter" });
     expect(close).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  });
+  it("makes search the native initial focus without a frame or a detour through Close", () => {
+    const original = HTMLDialogElement.prototype.showModal;
+    const initial: Element[] = [];
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn(() => 1)
+    );
+    HTMLDialogElement.prototype.showModal = function () {
+      original.call(this);
+      // Emulate native dialog focus selection, including the first focusable control fallback.
+      const target = this.querySelector<HTMLElement>("[autofocus]") ?? this.querySelector("button");
+      target?.focus();
+      initial.push(document.activeElement!);
+    };
+    try {
+      render(<CommandPalette open onClose={vi.fn()} onError={vi.fn()} commands={[]} />);
+      const search = screen.getByLabelText("Search commands");
+      expect(initial).toEqual([search]);
+      expect(document.activeElement).toBe(search);
+    } finally {
+      HTMLDialogElement.prototype.showModal = original;
+    }
   });
   for (const method of ["keyboard", "pointer"]) {
     it(`dismisses and restores focus before ${method} invocation without waiting for a frame`, async () => {
@@ -164,6 +188,14 @@ describe("command palette keyboard entry", () => {
   });
 });
 describe("centralized product settings", () => {
+  // The test loader stubs CSS. The real block layout separates category and scope names.
+  const style = document.createElement("style");
+  beforeAll(() => {
+    style.textContent = readFileSync(new URL("./product.css", import.meta.url), "utf8");
+    document.head.append(style);
+  });
+  afterAll(() => style.remove());
+
   it("searches a real category and focuses its actual editor control", async () => {
     render(<SettingsPanel model={model} />);
     fireEvent.change(screen.getByLabelText("Search settings"), {
