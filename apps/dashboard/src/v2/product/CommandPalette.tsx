@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Dialog } from "../design-system/primitives/Overlays";
 import { Input } from "../design-system/primitives/Controls";
 import { commandMatches, type WorkspaceCommand } from "./commands";
@@ -34,12 +35,11 @@ export function CommandPalette({
   }, [id, index]);
   const execute = (command: WorkspaceCommand) => {
     if (command.disabled) return;
-    onClose();
-    requestAnimationFrame(() => {
-      void Promise.resolve()
-        .then(() => command.run())
-        .catch(onError);
-    });
+    // Commit dismissal and restore dialog focus before the command can move it.
+    flushSync(onClose);
+    void Promise.resolve()
+      .then(() => command.run())
+      .catch(onError);
   };
   return (
     <Dialog

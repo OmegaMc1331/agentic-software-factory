@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "frontendInputObjects": {
     ".node-version": "ce62013c39aed63f656bb7ae41bdd45d81163ffe",
-    "apps/dashboard": "1e340a1786128098d6e03d834d9589651bf02374",
+    "apps/dashboard": "99f162a0f7d0eebee405236935fcdd98b4c91e5b",
     ".gitattributes": "88c438587175f6c4dcee1c18bb31aa8afd92d34d"
   },
   "assets": [
@@ -22,9 +22,9 @@
       "sha256": "82b0e98f611c14b605254b874622b910e92d9c4ad359c5c4163fa796c08b5c67"
     },
     {
-      "path": "assets/CommandPalette-XT7UVMCK.js",
-      "bytes": 2268,
-      "sha256": "6152cf05a82cc9f9c88b9f389677e4e28e7d643863f245542318d68ba230d16a"
+      "path": "assets/CommandPalette-LBBUKO6E.js",
+      "bytes": 2277,
+      "sha256": "a6fe75190e85e9af857f9c2b59dfe46d2c2aecadf470b0d28a6fdae199ad8627"
     },
     {
       "path": "assets/ConversationPanel-UQRRERPO.js",
@@ -457,14 +457,14 @@
       "sha256": "18be452724bfdc236c074ca94a249a7f41a86752c7d04ab258ce9ed5651f6a7e"
     },
     {
+      "path": "assets/main-A5XHSE73.js",
+      "bytes": 446119,
+      "sha256": "c9044b7fd8be6fe0a634b8ea5bb6b7c0e1d74db7172ae52f390ec933e9cb8395"
+    },
+    {
       "path": "assets/main-D37CXWC4.css",
       "bytes": 195715,
       "sha256": "832c973af66357124c170efc3fff90042969073c0af618258d0024ad1a3d56a8"
-    },
-    {
-      "path": "assets/main-ELOSUTPY.js",
-      "bytes": 445871,
-      "sha256": "3042bcac5025c556f130021db6c5fb26f70f32dd126be7fedebe909349f4bf8a"
     },
     {
       "path": "assets/main-HHGEGS3V.js",
@@ -497,9 +497,9 @@
       "sha256": "9e707ff07c098254550643233156f3f4045f8c34feb12d4513c37186c691f1f8"
     },
     {
-      "path": "assets/workspace-SZLZJE7B.js",
+      "path": "assets/workspace-UZSJME3F.js",
       "bytes": 158,
-      "sha256": "0e648ddeeb928d882d39698f47034996ef512977f3f158a354453019820ef170"
+      "sha256": "ce111f98b0d958658150b72c20f79077c86d268a1a94325c86d51ee5502087cb"
     },
     {
       "path": "assets/xterm-6XLZDKXK.js",
@@ -534,7 +534,7 @@
     {
       "path": "workspace.html",
       "bytes": 376,
-      "sha256": "0555c49bace0ab2966c32eb51c42a060e0782a9e848eb1ef848065b0a6d97266"
+      "sha256": "ae8ddfd8534bf4de5aab510d94028503c81b9ad3303a3efa59c255666dbe83b7"
     }
   ]
 }

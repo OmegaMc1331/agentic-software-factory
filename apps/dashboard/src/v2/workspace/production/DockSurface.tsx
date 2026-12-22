@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   createDockview,
   type IContentRenderer,
+  type GroupPanelPartInitParameters,
   type ITabRenderer,
   type TabPartInitParameters,
   type IGroupHeaderProps,
@@ -41,7 +42,17 @@ export const DockSurface = memo(function DockSurface({
         }
         this.element = element;
       }
-      init() {
+      private visibility?: { dispose(): void };
+      init({ api }: GroupPanelPartInitParameters) {
+        const view = dock.session.views.find((item) => item.id === this.id);
+        // Dockview's always renderer keeps hidden panels sized. Collapse editor hosts so
+        // CodeSurface's existing resize grace can release the DOM and keep the pane state.
+        if (view?.kind === "editor" || view?.kind === "code") {
+          this.element.hidden = !api.isVisible;
+          this.visibility = api.onDidVisibilityChange(({ isVisible }) => {
+            this.element.hidden = !isVisible;
+          });
+        }
         if (!disposed)
           setPortals((items) =>
             items.some((item) => item.id === this.id)
@@ -49,7 +60,9 @@ export const DockSurface = memo(function DockSurface({
               : [...items, { id: this.id, element: this.element }]
           );
       }
-      dispose() {}
+      dispose() {
+        this.visibility?.dispose();
+      }
     }
     class Tab implements ITabRenderer {
       element = document.createElement("span");

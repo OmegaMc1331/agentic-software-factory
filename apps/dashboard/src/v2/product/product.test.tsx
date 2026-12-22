@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsPanel } from "./SettingsPanel";
@@ -75,6 +76,91 @@ describe("command palette keyboard entry", () => {
     fireEvent.keyDown(search, { key: "Enter" });
     expect(close).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  });
+  for (const method of ["keyboard", "pointer"]) {
+    it(`dismisses and restores focus before ${method} invocation without waiting for a frame`, async () => {
+      const events: string[] = [];
+      const error = new Error("command failed");
+      const onError = vi.fn();
+      function Host() {
+        const [open, setOpen] = useState(false);
+        return (
+          <>
+            <button type="button" onClick={() => setOpen(true)}>
+              Commands
+            </button>
+            {open && (
+              <CommandPalette
+                open
+                onClose={() => {
+                  events.push("close");
+                  setOpen(false);
+                }}
+                onError={onError}
+                commands={[
+                  {
+                    id: "settings",
+                    title: "Open Settings",
+                    category: "Application",
+                    description: "Preferences",
+                    run: () => {
+                      events.push(document.querySelector("dialog") ? "still open" : "dismissed");
+                      events.push(document.activeElement === trigger ? "restored" : "lost focus");
+                      throw error;
+                    },
+                  },
+                ]}
+              />
+            )}
+          </>
+        );
+      }
+      render(<Host />);
+      const trigger = screen.getByText("Commands");
+      trigger.focus();
+      fireEvent.click(trigger);
+      const input = screen.getByLabelText("Search commands");
+      await waitFor(() => expect(document.activeElement).toBe(input));
+      // Holding the next frame must not hold an accepted command.
+      vi.stubGlobal(
+        "requestAnimationFrame",
+        vi.fn(() => 1)
+      );
+      if (method === "keyboard") fireEvent.keyDown(input, { key: "Enter" });
+      else fireEvent.click(screen.getByText("Open Settings"));
+      await act(async () => {});
+      expect(events).toEqual(["close", "dismissed", "restored"]);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(error);
+    });
+  }
+  it("never invokes a disabled selection or a cancelled palette", async () => {
+    const run = vi.fn();
+    const close = vi.fn();
+    render(
+      <CommandPalette
+        open
+        onClose={close}
+        onError={vi.fn()}
+        commands={[
+          {
+            id: "settings",
+            title: "Open Settings",
+            category: "Application",
+            description: "Preferences",
+            disabled: "Unavailable",
+            run,
+          },
+        ]}
+      />
+    );
+    fireEvent.keyDown(screen.getByLabelText("Search commands"), { key: "Enter" });
+    fireEvent.click(screen.getByText("Open Settings"));
+    expect(close).not.toHaveBeenCalled();
+    fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+    await act(async () => {});
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(run).not.toHaveBeenCalled();
   });
 });
 describe("centralized product settings", () => {
