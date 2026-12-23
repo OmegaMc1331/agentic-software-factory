@@ -85,6 +85,59 @@ fn read_stdin_and_report() {
     stdout.flush().unwrap();
 }
 
+const FLOOD_READY: &str = "both-streams-flushed";
+
+fn prime_flood(
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    ready: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    writeln!(stdout, "READY")?;
+    stdout.flush()?;
+    let Some(ready) = ready else {
+        return Ok(());
+    };
+
+    // The observer stops forwarding each stream at the limit. Signal out of band
+    // only after both pipes have accepted strictly more than that limit.
+    let chunk = [b'x'; 4096];
+    for _ in 0..=OUTPUT_LIMIT / chunk.len() {
+        stdout.write_all(&chunk)?;
+        stderr.write_all(&chunk)?;
+    }
+    stdout.flush()?;
+    stderr.flush()?;
+    std::fs::File::create_new(ready)?;
+    Ok(())
+}
+
+#[test]
+fn flood_readiness_requires_both_streams_beyond_the_limit() {
+    let directory = TempDir::new().unwrap();
+    let ready = directory.path().join(FLOOD_READY);
+    let mut stdout = Vec::new();
+    let mut empty = Vec::new();
+    prime_flood(&mut stdout, &mut empty, None).unwrap();
+    // The old cancellation trigger is already visible with no stderr at all.
+    assert!(stdout.starts_with(b"READY"));
+    assert!(stdout.len() < OUTPUT_LIMIT && empty.is_empty());
+    assert!(!ready.exists());
+
+    let mut short = vec![0; OUTPUT_LIMIT];
+    let mut stderr = std::io::BufWriter::with_capacity(2 * OUTPUT_LIMIT, &mut short[..]);
+    let error = prime_flood(&mut stdout, &mut stderr, Some(&ready)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+    assert!(stdout.len() > OUTPUT_LIMIT);
+    assert!(!ready.exists());
+
+    let mut stdout = std::io::BufWriter::with_capacity(2 * OUTPUT_LIMIT, Vec::new());
+    let mut stderr = std::io::BufWriter::with_capacity(2 * OUTPUT_LIMIT, Vec::new());
+    prime_flood(&mut stdout, &mut stderr, Some(&ready)).unwrap();
+    assert!(ready.is_file());
+    assert!(stdout.get_ref().len() > OUTPUT_LIMIT);
+    assert!(stderr.get_ref().len() > OUTPUT_LIMIT);
+}
+
 #[test]
 fn fake_child() {
     let Some(mode) = std::env::var_os(MODE_ENV) else {
@@ -152,14 +205,12 @@ fn fake_child() {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
-        "flood_output" => {
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "READY").unwrap();
-            stdout.flush().unwrap();
-            drop(stdout);
+        "flood_output" | "flood_past_limit" => {
             let chunk = [b'x'; 4096];
             let mut stdout = std::io::stdout().lock();
             let mut stderr = std::io::stderr().lock();
+            let ready = (mode == "flood_past_limit").then_some(std::path::Path::new(FLOOD_READY));
+            prime_flood(&mut stdout, &mut stderr, ready).unwrap();
             loop {
                 stdout.write_all(&chunk).unwrap();
                 stderr.write_all(&chunk).unwrap();
@@ -367,10 +418,26 @@ fn simultaneous_large_streams_remain_bounded_and_drained() {
 fn cancellation_stays_bounded_during_continuous_oversized_output() {
     let directory = TempDir::new().unwrap();
     let request = AgentRequest::new(mission_of_length(LARGE_MISSION), directory.path());
-    let (result, elapsed) = cancel_when_ready(
-        &fake_agent("flood_output").with_output_limit(OUTPUT_LIMIT),
-        &request,
-    );
+    let agent = fake_agent("flood_past_limit").with_output_limit(OUTPUT_LIMIT);
+    let ready = directory.path().join(FLOOD_READY);
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| agent.run_observed(&request, &cancel, |_, _| {}));
+        while !worker.is_finished() && started.elapsed() < CANCEL_BUDGET {
+            if ready.is_file() {
+                cancel.store(true, Ordering::Relaxed);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        worker.join().unwrap().unwrap()
+    });
+    let elapsed = started.elapsed();
+
+    assert!(ready.is_file());
+    assert!(result.output_metadata.stdout_bytes > OUTPUT_LIMIT as u64);
+    assert!(result.output_metadata.stderr_bytes > OUTPUT_LIMIT as u64);
 
     assert!(result.cancelled);
     assert!(result.stdout.contains("READY"));

@@ -23,7 +23,7 @@ alongside ASF compilation, regression suites or model execution.
 | Large staging/commit | 6,000 files, >=3 independent fixtures | Each <=10 s | Preserve exact contents, unstaged changes and safe refusal paths |
 | Useful workspace | Actual packaged application and browser | Cold <=2 s; warm <=1 s | Report individual observations and host load |
 | Project presentation switch | Durable state acknowledged | <=1.5 s | Correct project and preserved buffers are mandatory |
-| Warm command dispatch | Actual keyboard/palette action | <=100 ms | First module loading reported separately |
+| Warm command dispatch | Actual keyboard/palette action | <=100 ms per stage and combined dispatch | See warm command response below. Report first module loading separately. |
 | Warm Settings/Memory/Source Control | Actual populated views | <=500 ms | Record partial/unavailable data honestly |
 
 The memory write thresholds allow headroom above P13's approximately 20-30 ms
@@ -32,6 +32,41 @@ large fixture. The Git read ceilings bound the inherited approximately 0.4-1.1 s
 observations; they do not replace correct state with a stale cache. Large mutations
 are allowed seconds because they must validate and write thousands of real files.
 The UI must remain responsive and show an actual pending operation throughout.
+
+## Warm command response
+
+From 2026-12-23, measure each warm action prospectively under the following
+rule. The previous locator-to-invocation timer includes automation waits between
+inputs. Keep reporting it for comparison and preserve all previous verdicts.
+Keep the same workloads, inputs, collection checkpoints and first-use split.
+
+Start each input interval immediately before writing its browser protocol
+message. Include transport, scheduling, processing and rendering through the
+specified endpoint. A warm action must meet **each** of these 100 ms ceilings.
+
+1. Mouse press to usable native modal with the visible, focused, writable search
+   control connected to its visible listbox.
+2. Query insertion to the matching committed value and visible, enabled,
+   selected result for that exact command.
+3. Enter key down to the single actual invocation of that command.
+4. Invocation to verification of the matching visible result.
+5. The union of intervals 1 through 3 for this action, counting overlaps once.
+
+For opening and search, confirm readiness after an animation frame and a
+posted task. If the next trusted input arrives first, continue charging through
+the readiness check at that input. Revalidate identity, focus and readiness at
+the next input in either case. A missing or contradictory witness cannot pass.
+
+Bound the driver/browser clock offset per action by intersecting the four
+input send/receive brackets against their event timestamps. Expand the offset
+bounds by 0.3 ms per end. Use the same offset for all ends in the union.
+Allow 0.6 ms each way for same-browser differences. Require a valid clock
+intersection and the upper bound within each ceiling. Report definite misses
+and uncertain observations separately. Never subtract estimated overhead.
+
+Retain the original pre-locator start through invocation, press return and
+matching visible result as separate observations. The populated-view and
+other performance requirements still apply.
 
 ## Large workload and resources
 
