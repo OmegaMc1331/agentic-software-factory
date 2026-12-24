@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use fs4::FileExt;
@@ -473,31 +474,7 @@ impl Repo {
         let mut hash = Sha256::new();
         hash.update(&raw);
         hash.update(&index_bytes);
-        let mut remaining = 64 * 1024 * 1024;
-        for change in &mut status.changes {
-            change.supported =
-                validate_path(&change.path).is_ok() && check_path(&self.root, &change.path).is_ok();
-            if !change.supported {
-                continue;
-            }
-            let path = self.root.join(&change.path);
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if !linked(&meta) && meta.is_file() => {
-                    hash.update(meta.len().to_le_bytes());
-                    hash.update(format!("{:?}", meta.modified().ok()));
-                    if meta.len() <= TEXT_LIMIT as u64 && remaining >= meta.len() as usize {
-                        let data = read_optional(&path, TEXT_LIMIT)?;
-                        remaining -= data.len();
-                        hash.update(data);
-                    } else {
-                        change.supported = false;
-                    }
-                }
-                Ok(_) => change.supported = false,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(GitError::Io(error)),
-            }
-        }
+        fingerprint_changes(&self.root, &mut status.changes, &mut hash)?;
         status.generation = format!("{:x}", hash.finalize());
         for name in [
             "MERGE_HEAD",
@@ -1387,6 +1364,11 @@ pub fn validate_path(value: &str) -> Result<()> {
 }
 
 fn check_path(root: &Path, relative: &str) -> Result<()> {
+    checked_metadata(root, relative).map(|_| ())
+}
+
+fn checked_metadata(root: &Path, relative: &str) -> Result<Option<fs::Metadata>> {
+    let mut leaf = None;
     let mut path = root.to_path_buf();
     for part in relative.split('/') {
         path.push(part);
@@ -1394,12 +1376,12 @@ fn check_path(root: &Path, relative: &str) -> Result<()> {
             Ok(metadata) if linked(&metadata) => {
                 return Err(GitError::Protected("Linked/reparse source path".into()))
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(metadata) => leaf = Some(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(GitError::Io(error)),
         }
     }
-    Ok(())
+    Ok(leaf)
 }
 
 fn linked(metadata: &fs::Metadata) -> bool {
@@ -1412,6 +1394,205 @@ fn linked(metadata: &fs::Metadata) -> bool {
     {
         metadata.file_type().is_symlink()
     }
+}
+
+// Keep the total read concurrency bounded even across repositories. Acquire extra
+// lanes only without waiting, so simultaneous observations cannot deadlock.
+const READERS: usize = 4;
+const WINDOW: usize = 1024;
+const SMALL_FILE: usize = TEXT_LIMIT / WINDOW;
+static READ_LANES: [Mutex<()>; READERS] = [const { Mutex::new(()) }; READERS];
+
+struct FingerprintFile<'a> {
+    relative: &'a str,
+    metadata: fs::Metadata,
+}
+
+impl FingerprintFile<'_> {
+    fn check(&self, current: &fs::Metadata) -> Result<()> {
+        let expected = &self.metadata;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (
+                expected.dev(),
+                expected.ino(),
+                expected.ctime(),
+                expected.ctime_nsec(),
+            ) != (
+                current.dev(),
+                current.ino(),
+                current.ctime(),
+                current.ctime_nsec(),
+            ) {
+                return Err(GitError::Stale);
+            }
+        }
+        if !current.is_file()
+            || linked(current)
+            || current.len() != expected.len()
+            || current.modified().ok() != expected.modified().ok()
+            || current.created().ok() != expected.created().ok()
+        {
+            return Err(GitError::Stale);
+        }
+        Ok(())
+    }
+
+    fn read(&self, root: &Path) -> Result<Vec<u8>> {
+        // A path may have changed since selection, particularly late in a window.
+        self.check(&checked_metadata(root, self.relative)?.ok_or(GitError::Stale)?)?;
+        let path = root.join(self.relative);
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = options.open(&path).map_err(GitError::Io)?;
+        self.check(&file.metadata().map_err(GitError::Io)?)?;
+        let size = self.metadata.len() as usize;
+        let mut data = vec![0; size];
+        (&file).read_exact(&mut data).map_err(GitError::Io)?;
+        self.verify_read(root, &file)?;
+        Ok(data)
+    }
+
+    fn verify_read(&self, root: &Path, file: &File) -> Result<()> {
+        self.check(&file.metadata().map_err(GitError::Io)?)?;
+        self.check(&checked_metadata(root, self.relative)?.ok_or(GitError::Stale)?)
+    }
+
+    fn hash_metadata(&self, hash: &mut Sha256) {
+        hash.update(self.metadata.len().to_le_bytes());
+        hash.update(format!("{:?}", self.metadata.modified().ok()));
+    }
+}
+
+// The same permits cover both passes. Join every reader before returning
+// an error and retain the first error in Git order, not completion order.
+fn ordered_window<T: Sync, U: Send>(
+    entries: &[T],
+    lanes: usize,
+    phase: &'static str,
+    inspect: impl Fn(&T) -> Result<U> + Sync,
+) -> Result<Vec<U>> {
+    if lanes == 1 || entries.len() < READERS {
+        return entries.iter().map(inspect).collect();
+    }
+    std::thread::scope(|scope| {
+        let inspect = &inspect;
+        let mut jobs = Vec::new();
+        for chunk in entries.chunks(entries.len().div_ceil(lanes)) {
+            let job = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut timing = SourceTiming::start("fingerprint");
+                let result = chunk.iter().map(inspect).collect::<Result<Vec<_>>>();
+                timing.phase(phase);
+                result
+            });
+            jobs.push(job.map_err(GitError::Io)?);
+        }
+        let mut result = Ok(Vec::with_capacity(entries.len()));
+        for job in jobs {
+            let values = job.join().unwrap_or_else(|_| {
+                Err(GitError::Io(std::io::Error::other(
+                    "fingerprint reader panicked",
+                )))
+            });
+            result = result.and_then(|mut ordered| {
+                ordered.extend(values?);
+                Ok(ordered)
+            });
+        }
+        result
+    })
+}
+
+fn hash_window(
+    root: &Path,
+    files: &[FingerprintFile<'_>],
+    lanes: usize,
+    hash: &mut Sha256,
+) -> Result<()> {
+    let reads = ordered_window(files, lanes, "read_chunk", |file| file.read(root))?;
+    for (file, bytes) in files.iter().zip(reads) {
+        file.hash_metadata(hash);
+        hash.update(bytes);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod fingerprint_tests;
+
+fn fingerprint_changes(root: &Path, changes: &mut [Change], hash: &mut Sha256) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let lanes = read_lanes(&READ_LANES, changes.len());
+    fingerprint_with_lanes(root, changes, hash, lanes.len())
+}
+
+fn read_lanes(pool: &[Mutex<()>; READERS], count: usize) -> Vec<std::sync::MutexGuard<'_, ()>> {
+    let wanted = count.div_ceil(64).min(READERS);
+    let mut lanes: Vec<_> = pool
+        .iter()
+        .filter_map(|m| m.try_lock().ok())
+        .take(wanted)
+        .collect();
+    if lanes.is_empty() {
+        lanes.push(pool[0].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    lanes
+}
+
+fn fingerprint_with_lanes(
+    root: &Path,
+    changes: &mut [Change],
+    hash: &mut Sha256,
+    lanes: usize,
+) -> Result<()> {
+    let mut remaining = 64 * 1024 * 1024;
+    for window in changes.chunks_mut(WINDOW) {
+        let metadata = ordered_window(window, lanes, "metadata_chunk", |change| {
+            let checked =
+                validate_path(&change.path).and_then(|_| checked_metadata(root, &change.path));
+            Ok(match checked {
+                Ok(Some(meta)) if meta.is_file() => (true, Some(meta)),
+                Ok(None) => (true, None), // Deleted paths can still be staged.
+                _ => (false, None),
+            })
+        })?;
+        let mut pending = Vec::new();
+        for (change, (supported, metadata)) in window.iter_mut().zip(metadata) {
+            change.supported = supported;
+            let Some(metadata) = metadata else { continue };
+            let file = FingerprintFile {
+                relative: &change.path,
+                metadata,
+            };
+            let size = file.metadata.len();
+            // Reserve in original order. Exact-length reads keep a window at or below
+            // 1 MiB. Larger files and small requests stay serial.
+            if lanes > 1 && size <= SMALL_FILE as u64 && size <= remaining {
+                remaining -= size;
+                pending.push(file);
+            } else {
+                hash_window(root, &pending, lanes, hash)?;
+                pending.clear();
+                file.hash_metadata(hash);
+                if size > TEXT_LIMIT as u64 || size > remaining {
+                    change.supported = false;
+                } else {
+                    remaining -= size;
+                    hash.update(file.read(root)?);
+                }
+            }
+        }
+        hash_window(root, &pending, lanes, hash)?;
+    }
+    Ok(())
 }
 
 fn read_optional(path: &Path, limit: usize) -> Result<Vec<u8>> {
