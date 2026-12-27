@@ -108,6 +108,36 @@ function fixture() {
   return { disks, drafts, locals, api, journal, host, manager };
 }
 describe("production editor document ownership", () => {
+  it("skips only an acknowledged draft on page hide and flushes the next edit", async () => {
+    const f = fixture(),
+      m = f.manager(),
+      id = await m.open(file);
+    m.setText(id, "first");
+    await m.persist(id);
+    await m.persist(id, { pageHide: true });
+    expect(f.api.saveDraft).toHaveBeenCalledTimes(1);
+    expect(m.get(id)?.dirty).toBe(true);
+    m.setText(id, "newer");
+    expect(m.needsUnloadWarning()).toBe(true);
+    await m.persist(id, { pageHide: true });
+    expect(f.drafts.get(id)?.document.content).toBe("newer");
+    expect(f.drafts.get(id)?.revision).toBe(2);
+    await m.persist(id);
+    expect(f.drafts.get(id)?.revision).toBe(3);
+  });
+  it("retains the page-hide recovery write after a draft failure", async () => {
+    const f = fixture(),
+      m = f.manager(),
+      id = await m.open(file);
+    m.setText(id, "retained");
+    f.api.saveDraft.mockRejectedValueOnce(new Error("unavailable"));
+    await m.persist(id);
+    expect(m.needsUnloadWarning()).toBe(true);
+    await m.persist(id, { pageHide: true });
+    expect(f.api.saveDraft).toHaveBeenCalledTimes(2);
+    expect(f.drafts.get(id)?.document.content).toBe("retained");
+    expect(m.get(id)?.dirty).toBe(true);
+  });
   it("can reopen a released canonical alias without following a dangling document ID", async () => {
     const f = fixture(),
       m = f.manager(),

@@ -60,6 +60,7 @@ interface RecordState {
   panes: Map<string, Pane>;
   listeners: Set<() => void>;
   draftRevision: number;
+  acknowledgedDraft?: { generation: number; file: FileRef };
   readEpoch: number;
   timer?: ReturnType<typeof setTimeout>;
   draftPromise?: Promise<void>;
@@ -556,6 +557,7 @@ export class DocumentManager {
       try {
         const saved = await this.io(() => this.api.saveDraft(document, record.draftRevision));
         record.draftRevision = saved.revision;
+        record.acknowledgedDraft = { generation, file: document.file };
         const current = record.snapshot.generation === generation;
         this.publish(record, { draftSaving: false, recoverySaved: current, recoveryError: "" });
         this.persistLocal(record);
@@ -573,9 +575,18 @@ export class DocumentManager {
     })();
     return record.draftPromise;
   }
-  async persist(id: string) {
+  async persist(id: string, { pageHide = false } = {}) {
     const record = this.records.get(this.resolve(id));
     if (record) {
+      // WebKit can reject a second draft write during page teardown.
+      const { snapshot, acknowledgedDraft } = record;
+      if (
+        pageHide &&
+        snapshot.recoverySaved &&
+        acknowledgedDraft?.generation === snapshot.generation &&
+        acknowledgedDraft.file === snapshot.file
+      )
+        return record.local;
       clearTimeout(record.timer);
       await this.flush(record);
       await record.local;

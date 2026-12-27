@@ -163,7 +163,7 @@ export function WorkspaceShell({ model }: { model: WorkspaceModel }) {
     const hide = () => {
       void model.save();
       for (const document of model.documents.all())
-        if (document.dirty) void model.documents.persist(document.id);
+        if (document.dirty) void model.documents.persist(document.id, { pageHide: true });
     };
     window.addEventListener("beforeunload", before);
     window.addEventListener("pagehide", hide);
@@ -1359,10 +1359,7 @@ export function WorkspaceShell({ model }: { model: WorkspaceModel }) {
               tone="primary"
               onClick={() => {
                 const view = session?.views.find((view) => view.id === state.confirmClose);
-                if (view?.documentId)
-                  void model.documents.save(view.documentId).then((saved) => {
-                    if (saved) dock?.close(view.id);
-                  });
+                if (view?.documentId) void dock?.saveAndClose(view.id);
                 else if (view) dock?.close(view.id);
               }}
             >

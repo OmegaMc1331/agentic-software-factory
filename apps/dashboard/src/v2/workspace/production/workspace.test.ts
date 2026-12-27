@@ -37,7 +37,82 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
+describe("save and close", () => {
+  it.each(["saved", "new edit", "cancel", "reopen", "failed"])(
+    "only closes a clean document for the current confirmation after %s",
+    async (outcome) => {
+      const model = new WorkspaceModel(vi.fn() as typeof request),
+        doc = document(),
+        session = doc.sessions[0];
+      const file = { project_id: a, root_id: `r_${"b".repeat(32)}`, path: "src/main.rs" };
+      const view = createView(session, "editor", { file, documentId: `d_${"f".repeat(32)}` });
+      view.state.dirty = true;
+      session.views = [view];
+      session.activeViewId = view.id;
+      model.state = { ...model.state, document: doc };
+      const dock = new DockSession(model, session.id);
+      const current = { dirty: true } as EditorDocument;
+      vi.spyOn(model.documents, "get").mockImplementation(() => current);
+      let acknowledge!: (saved: boolean) => void;
+      const pending = new Promise<boolean>((resolve) => {
+        acknowledge = resolve;
+      });
+      const save = vi.spyOn(model.documents, "save").mockImplementation(() => pending);
+      dock.requestClose(view.id);
+      const closing = dock.saveAndClose(view.id);
+      expect(save).toHaveBeenCalledWith(view.documentId, file);
+      if (outcome === "cancel" || outcome === "reopen") {
+        model.state = { ...model.state, confirmClose: null };
+        if (outcome === "reopen") dock.requestClose(view.id);
+      }
+      current.dirty = outcome === "new edit" || outcome === "failed";
+      view.state.dirty = current.dirty;
+      acknowledge(outcome !== "failed");
+      await closing;
+      expect(model.session!.views[0].closed).toBe(outcome === "saved");
+      expect(model.state.confirmClose).toBe(
+        outcome === "saved" || outcome === "cancel" ? null : view.id
+      );
+      model.dispose();
+    }
+  );
+});
 describe("repository view keyboard focus", () => {
+  it.each(["inside", "outside", "late"])(
+    "respects focus during the pending dock frame (%s)",
+    (destination) => {
+      const model = new WorkspaceModel(vi.fn() as typeof request);
+      const dock = new DockSession(model, createSession(a).id);
+      const doc = globalThis.document;
+      const root = doc.createElement("div"),
+        outside = doc.createElement("button");
+      root.tabIndex = -1;
+      doc.body.append(root, outside);
+      const select = doc.createElement("select"),
+        field = doc.createElement("input");
+      field.type = "search";
+      if (destination !== "late") root.append(select, field);
+      dock.api = { activePanel: { view: { content: { element: root } } } } as never;
+      let frame!: FrameRequestCallback;
+      vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((callback) => {
+        frame = callback;
+        return 1;
+      });
+      try {
+        dock.focus();
+        expect(doc.activeElement).toBe(destination === "late" ? root : select);
+        if (destination === "late") root.append(field);
+        else if (destination === "inside") field.focus();
+        else outside.focus();
+        frame(0);
+        expect(doc.activeElement).toBe(destination === "outside" ? outside : field);
+      } finally {
+        outside.remove();
+        root.remove();
+        model.dispose();
+      }
+    }
+  );
   it("closes an ownerless restored file view without offering another document's save actions", () => {
     const model = new WorkspaceModel(vi.fn() as typeof request),
       doc = document(),

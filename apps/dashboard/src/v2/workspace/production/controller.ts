@@ -696,6 +696,32 @@ export class DockSession {
       panel.title = this.session.views.find((view) => view.id === panel.id)?.title ?? "View";
     this.model.updateSession(this.sessionId, (s) => ({ ...s, layout, activeViewId }));
   }
+  private closeRequest = 0;
+  async saveAndClose(id: string) {
+    const view = this.session.views.find((v) => v.id === id);
+    if (!view?.documentId || !view.file || this.model.state.confirmClose !== id) return;
+    const request = this.closeRequest;
+    // A coalesced save may acknowledge older text while a newer edit is dirty.
+    if (!(await this.model.documents.save(view.documentId, view.file))) return;
+    const current = this.model.session?.views.find((v) => v.id === id);
+    if (
+      this.closeRequest !== request ||
+      this.model.state.confirmClose !== id ||
+      current?.sessionId !== this.sessionId ||
+      current.documentId !== view.documentId ||
+      !current.file
+    )
+      return;
+    const document = this.model.documents.get(view.documentId, current.file);
+    if (
+      document &&
+      !document.dirty &&
+      !document.saving &&
+      !document.conflict &&
+      !document.draftConflict
+    )
+      this.requestClose(id);
+  }
   requestClose(id = this.api?.activePanel?.id) {
     if (!id) return;
     const view = this.session.views.find((v) => v.id === id);
@@ -704,6 +730,7 @@ export class DockSession {
       return;
     }
     if (view?.state.dirty) {
+      this.closeRequest++;
       this.model.state = { ...this.model.state, confirmClose: id };
       this.model.announce("This view has a retained draft. Confirm navigation-only closure.");
       return;
@@ -806,7 +833,6 @@ export class DockSession {
     const panel = this.api?.activePanel;
     if (panel) {
       const root = panel.view.content.element;
-      const previous = document.activeElement;
       const apply = () => {
         if (this.api?.activePanel !== panel || !root.isConnected) return;
         const target =
@@ -819,9 +845,11 @@ export class DockSession {
         (target ?? root).focus();
       };
       apply();
+      const initial = document.activeElement;
       requestAnimationFrame(() => {
         const active = document.activeElement;
-        if (active !== previous && active !== document.body && !root.contains(active)) return;
+        // A user may already be typing in another control in this panel.
+        if (active !== initial && active !== document.body && active !== root) return;
         apply();
       });
     }

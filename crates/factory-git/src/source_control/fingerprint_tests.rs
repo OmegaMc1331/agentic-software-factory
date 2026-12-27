@@ -214,7 +214,7 @@ fn file_access_error_aborts_the_entire_window() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
         if File::open(&path).is_ok() {
             // Privileged Unix runners can bypass mode bits. Force ENOTDIR instead.
             let mut item = selected(root, "private");
