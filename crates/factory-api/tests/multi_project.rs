@@ -1055,7 +1055,10 @@ async fn mcp_grants_delivery_and_deleted_projects_never_fall_back_to_another_pro
     drop(a);
     drop(b);
     detail("contexts_released", 1);
-    result(fixture.app.projects.close(&fixture.bid), "close_b");
+    result(
+        fixture.app.close_project_exclusively(&fixture.bid).await,
+        "close_b",
+    );
     detail("close_b", 1);
     result(fixture.app.projects.remove(&fixture.bid), "remove_b");
     detail("remove_b", 1);
@@ -1080,7 +1083,10 @@ async fn mcp_grants_delivery_and_deleted_projects_never_fall_back_to_another_pro
         "default_a",
     );
     drop(client);
-    result(fixture.app.projects.close(&fixture.aid), "cleanup");
+    result(
+        fixture.app.close_project_exclusively(&fixture.aid).await,
+        "cleanup",
+    );
     detail("cleanup", 1);
 }
 

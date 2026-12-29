@@ -101,6 +101,13 @@ impl FactoryApplication {
             project_routes: project_routes().fallback(crate::app::api_not_found),
         })
     }
+
+    /// In-process teardown only, outside request handlers (which hold read admission).
+    /// Exclude the presence scan across the single, still-guarded close.
+    pub async fn close_project_exclusively(&self, id: &ProjectId) -> Result<(), ProjectError> {
+        let _admission = self.admission.write().await;
+        self.projects.close(id)
+    }
 }
 
 pub fn application_router(state: Arc<FactoryApplication>) -> Router {
